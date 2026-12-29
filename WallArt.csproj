@@ -8,7 +8,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>Wallart.ico</ApplicationIcon>
-    <Version>1.6.3</Version>
+    <Version>1.6.4</Version>
     <Authors>Furkan Şen</Authors>
     <Company>Furkan Şen</Company>
     <Product>WallArt</Product>
