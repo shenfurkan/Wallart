@@ -116,7 +116,7 @@ internal static class Program
         Func<HttpRequestMessage, HttpResponseMessage>? responder = null)
     {
         if (responder == null)
-            responder = _ => ImageResponse(MakePng(4, 2));
+            responder = _ => ImageResponse(MakePng(1200, 800));
 
         var client = new HttpClient(new FakeHandler(responder));
         return new ArtProviderOrchestrator(providers, config, log, client);
@@ -188,14 +188,25 @@ internal static class Program
         var portraitProvider = new FakeProvider("Museum A",
             MakeArt("Museum A", "portrait", url: "https://example.test/portrait.png"),
             good);
-        var portraitBytes = MakePng(2, 4);
-        var landscapeBytes = MakePng(4, 2);
+        var portraitBytes = MakePng(800, 1200);
+        var landscapeBytes = MakePng(1200, 800);
         var portraitResult = await MakeOrchestrator(new FakeConfig(), log, new[] { portraitProvider }, request =>
         {
             var path = request.RequestUri?.AbsolutePath ?? "";
             return path.Contains("portrait") ? ImageResponse(portraitBytes) : ImageResponse(landscapeBytes);
         }).GetNextArtworkAsync();
         Assert(portraitResult.Metadata?.Id == "good", "Portrait image should be skipped.");
+
+        // Low-resolution images should be skipped before they get stretched onto the desktop.
+        var lowResProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "lowres", url: "https://example.test/lowres.png"),
+            good);
+        var lowResResult = await MakeOrchestrator(new FakeConfig(), log, new[] { lowResProvider }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("lowres") ? ImageResponse(MakePng(400, 300)) : ImageResponse(landscapeBytes);
+        }).GetNextArtworkAsync();
+        Assert(lowResResult.Metadata?.Id == "good", "Low-resolution image should be skipped.");
     }
 
     private static async Task TestOrchestratorRetryBudget()

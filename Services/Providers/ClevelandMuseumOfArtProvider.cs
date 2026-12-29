@@ -67,6 +67,9 @@ public class ClevelandMuseumOfArtProvider : IArtProvider
         {
             artist = GetString(creators[0], "description") ?? "Unknown";
         }
+        if (artist == "Unknown")
+            throw new Exception("Skipping painting with no named creator — retrying.");
+
         var date = GetString(art, "creation_date") ?? "";
         var medium = GetString(art, "technique") ?? "Painting";
 

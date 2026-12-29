@@ -25,6 +25,7 @@ WallArt runs quietly in the background and updates your desktop wallpaper on a c
 - **Horizontal Image Priority** Optionally filter out portrait oriented artworks so only landscape images are set as your wallpaper
 - **Automatic Updates** Checks GitHub Releases at startup and once a day; newer installers download and install in the background, then WallArt restarts in the tray
 - **Screen-Aware Sizing** Wallpapers are rendered at the primary display's resolution and aspect ratio instead of always being upscaled to 4K
+- **Quality-First Selection** Prefers museum highlights, named artists, relevance-ranked pages and higher-resolution images; skips low-resolution results
 
 ---
 

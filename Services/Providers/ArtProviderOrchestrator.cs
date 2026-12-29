@@ -32,6 +32,10 @@ public class ArtProviderOrchestrator
     // Download guard: refuse images larger than 50 MB while streaming.
     private const long MaxImageBytes = 50L * 1024 * 1024;
 
+    // Small images look blurry when fitted to a desktop, so skip them and retry.
+    private const int MinImageLongEdge = 1000;
+    private const long MinImagePixels = 600_000;
+
     private readonly IEnumerable<IArtProvider> _providers;
     private readonly IConfigurationService _configService;
     private readonly ILogService _logService;
@@ -143,27 +147,28 @@ public class ArtProviderOrchestrator
                             if (ms.Length > MaxImageBytes)
                                 throw new Exception("Image exceeds 50 MB limit.");
 
-                            if (!identified && ms.Length >= 8192 && _configService.Current.PreferHorizontalImages)
+                            if (!identified && ms.Length >= 8192)
                             {
                                 var size = TryReadImageSize(ms);
                                 if (size is { } imageSize)
                                 {
                                     identified = true;
-                                    if (imageSize.Width < imageSize.Height)
-                                    {
-                                        throw new Exception($"Skipping portrait image {imageSize.Width}×{imageSize.Height} — retrying.");
-                                    }
+                                    var reason = GetImageRejectionReason(imageSize, _configService.Current.PreferHorizontalImages);
+                                    if (reason != null)
+                                        throw new Exception(reason);
                                 }
                             }
                         }
 
                         // One last check in case the image was very small or identify failed earlier.
-                        if (!identified && _configService.Current.PreferHorizontalImages)
+                        if (!identified)
                         {
                             var size = TryReadImageSize(ms);
-                            if (size is { } imageSize && imageSize.Width < imageSize.Height)
+                            if (size is { } imageSize)
                             {
-                                throw new Exception($"Skipping portrait image {imageSize.Width}×{imageSize.Height} — retrying.");
+                                var reason = GetImageRejectionReason(imageSize, _configService.Current.PreferHorizontalImages);
+                                if (reason != null)
+                                    throw new Exception(reason);
                             }
                         }
 
@@ -190,6 +195,20 @@ public class ArtProviderOrchestrator
 
         _logService.LogError("All providers failed.");
         return (null, null);
+    }
+
+    private static string? GetImageRejectionReason(System.Drawing.Size size, bool preferHorizontal)
+    {
+        if (preferHorizontal && size.Width < size.Height)
+            return $"Skipping portrait image {size.Width}×{size.Height} — retrying.";
+
+        if (Math.Max(size.Width, size.Height) < MinImageLongEdge ||
+            (long)size.Width * size.Height < MinImagePixels)
+        {
+            return $"Skipping low-resolution image {size.Width}×{size.Height} — retrying.";
+        }
+
+        return null;
     }
 
     // GDI+ only needs the image header when validateImageData is false, so this is cheap

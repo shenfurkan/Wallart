@@ -28,8 +28,9 @@ public class VictoriaAndAlbertMuseumProvider : IArtProvider
     {
         _logService.LogInfo($"[{ProviderName}] Fetching artworks...");
 
-        // q=painting filters to actual paintings; the API exposes up to 100 pages of 100 records.
-        var page = Random.Shared.Next(1, 101);
+        // q=painting is relevance-ranked; the first pages have far more named-artist
+        // paintings, so stay in the top 30 pages instead of pulling from the whole tail.
+        var page = Random.Shared.Next(1, 31);
         var url = $"https://api.vam.ac.uk/v2/objects/search?images_exist=1&q=painting&page_size=100&page={page}";
         _logService.LogInfo($"[{ProviderName}] Fetching page {page}...");
 
@@ -44,20 +45,34 @@ public class VictoriaAndAlbertMuseumProvider : IArtProvider
             throw new Exception("No artworks found.");
 
         // Full-text q=painting can also match drawings, prints or decorative objects that
-        // merely mention a painting. Keep only records whose object type is actually a painting.
+        // merely mention a painting. Keep actual paintings, preferring ones with a named maker.
         var paintingIndices = new System.Collections.Generic.List<int>();
+        var namedPaintingIndices = new System.Collections.Generic.List<int>();
         for (var i = 0; i < count; i++)
         {
             var candidate = records[i];
             var objectType = candidate.TryGetProperty("objectType", out var ot) ? ot.GetString() ?? "" : "";
-            if (objectType.Contains("painting", StringComparison.OrdinalIgnoreCase))
-                paintingIndices.Add(i);
+            if (!objectType.Contains("painting", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            paintingIndices.Add(i);
+            var makerName = candidate.TryGetProperty("_primaryMaker", out var maker) &&
+                            maker.TryGetProperty("name", out var name)
+                ? name.GetString() ?? ""
+                : "";
+            if (!string.IsNullOrWhiteSpace(makerName) &&
+                !makerName.Equals("unknown", StringComparison.OrdinalIgnoreCase) &&
+                !makerName.Equals("unknown artist", StringComparison.OrdinalIgnoreCase))
+            {
+                namedPaintingIndices.Add(i);
+            }
         }
 
         if (paintingIndices.Count == 0)
             throw new Exception("No paintings found on this page.");
 
-        var record = records[paintingIndices[Random.Shared.Next(paintingIndices.Count)]];
+        var chosenIndices = namedPaintingIndices.Count > 0 ? namedPaintingIndices : paintingIndices;
+        var record = records[chosenIndices[Random.Shared.Next(chosenIndices.Count)]];
 
         // systemNumber is already alphanumeric, but sanitize it anyway since it becomes a filename ID.
         var id = SecurityHelper.SanitizeId(record.GetProperty("systemNumber").GetString());
