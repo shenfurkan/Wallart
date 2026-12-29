@@ -77,6 +77,10 @@ dotnet run --project tests/WallArt.Tests/WallArt.Tests.csproj -c Release
 dotnet publish WallArt.csproj -c Release -r win-x64 --self-contained true -o publish
 ```
 
+## License
+
+WallArt is released under the [MIT License](LICENSE).
+
 ## Data & Privacy
 
 WallArt interacts exclusively with public museum APIs. No personal data is collected or transmitted. Downloaded images are stored locally in your `Pictures\Wallpaper Art` directory.

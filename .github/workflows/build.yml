@@ -22,16 +22,21 @@ jobs:
           dotnet-version: '10.0.x'
 
       # Tag name becomes the installer version; ordinary branch builds use a dev version.
+      # The numeric version is required for Windows file/installer version metadata.
       - name: Determine app version
         id: version
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME.TrimStart('v')
+            $parts = $version.Split('.')
+            $numeric = (($parts + @('0', '0', '0'))[0..3]) -join '.'
           } else {
             $version = '0.0.0-dev'
+            $numeric = '0.0.0.0'
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "numericVersion=$numeric" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       # Self-contained single-file publish: the exe includes the .NET runtime,
       # so users do not need to install .NET separately.
@@ -59,7 +64,10 @@ jobs:
           }
 
           New-Item -ItemType Directory -Force installer_output | Out-Null
-          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" installer.iss
+          & $iscc `
+            "/DAppVersion=${{ steps.version.outputs.version }}" `
+            "/DAppVersionNumeric=${{ steps.version.outputs.numericVersion }}" `
+            installer.iss
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }

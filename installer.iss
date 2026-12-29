@@ -1,22 +1,39 @@
-; Inno Setup script for the WallArt per-user installer.
-; The workflow passes the release tag version via /DAppVersion=..., for example:
-;   ISCC.exe /DAppVersion=1.6.0 installer.iss
-; Local builds can compile it with the default "dev" version below.
+﻿; Inno Setup script for the WallArt per-user installer.
+; The workflow passes the release version via /DAppVersion=... and a numeric
+; Windows version via /DAppVersionNumeric=... (for example 1.6.3 / 1.6.3.0).
 
 #ifndef AppVersion
   #define AppVersion "dev"
 #endif
+#ifndef AppVersionNumeric
+  #define AppVersionNumeric "0.0.0.0"
+#endif
 
 #define AppName "WallArt"
-#define AppPublisher "WallArt"
+#define AppPublisher "Furkan Şen"
 #define AppExeName "WallArt.exe"
+#define AppUrl "https://github.com/shenfurkan/Wallart"
 
 [Setup]
 ; Stable AppId so newer installers upgrade the same installation entry.
 AppId={{B2E7F8A1-4C3D-4E5F-9A1B-2C3D4E5F6A7B}
 AppName={#AppName}
 AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
+AppPublisherURL={#AppUrl}
+AppSupportURL={#AppUrl}/issues
+AppUpdatesURL={#AppUrl}/releases
+AppCopyright=MIT License - Copyright (c) 2026 Furkan Şen
+AppComments=Automatic fine art wallpaper daemon for Windows
+; File properties shown in Explorer and Windows "Apps & features".
+VersionInfoVersion={#AppVersionNumeric}
+VersionInfoCompany={#AppPublisher}
+VersionInfoDescription={#AppName} installer
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersionNumeric}
+VersionInfoCopyright=MIT License - Copyright (c) 2026 Furkan Şen
+
 ; Per-user install: no administrator rights needed.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\{#AppName}
@@ -39,6 +56,8 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 [Files]
 ; Single-file self-contained publish output from the GitHub Actions build.
 Source: "publish\WallArt.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Ship the MIT license alongside the app.
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

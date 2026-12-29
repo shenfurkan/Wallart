@@ -8,7 +8,16 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>Wallart.ico</ApplicationIcon>
-    <Version>1.6.2</Version>
+    <Version>1.6.3</Version>
+    <Authors>Furkan Şen</Authors>
+    <Company>Furkan Şen</Company>
+    <Product>WallArt</Product>
+    <AssemblyTitle>WallArt</AssemblyTitle>
+    <Description>Automatic fine art wallpaper daemon for Windows</Description>
+    <Copyright>Copyright (c) 2026 Furkan Şen</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/shenfurkan/Wallart</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/shenfurkan/Wallart</RepositoryUrl>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
