@@ -50,7 +50,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "WallArt"; Flags: deletevalue
 
 [Run]
+; Normal installs show the "Launch WallArt" checkbox on the finish page.
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+; Silent installs (auto-update) restart WallArt hidden in the tray.
+Filename: "{app}\{#AppExeName}"; Parameters: "--autostart"; Flags: nowait; Check: WizardSilent
 
 [UninstallDelete]
 ; The app creates this Startup shortcut on first launch.

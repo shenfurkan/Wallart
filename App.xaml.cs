@@ -62,13 +62,27 @@ public partial class App : Application
             // A standard browser UA avoids some public APIs rejecting custom client tokens.
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36");
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = TimeSpan.FromSeconds(20);
             // Hard cap for buffered responses; streaming downloads have their own limit.
             client.MaxResponseContentBufferSize = 50L * 1024 * 1024;
         })
         .AddHttpMessageHandler<HttpsEnforcingHandler>();
 
         services.AddSingleton(sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("Default"));
+
+        // Separate client for update downloads: installers are larger and can take longer than API calls.
+        services.AddHttpClient("Updates", client =>
+        {
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36");
+            client.Timeout = TimeSpan.FromMinutes(5);
+            client.MaxResponseContentBufferSize = 200L * 1024 * 1024;
+        })
+        .AddHttpMessageHandler<HttpsEnforcingHandler>();
+
+        services.AddSingleton(sp => new UpdateService(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("Updates"),
+            sp.GetRequiredService<ILogService>()));
 
         // Museum providers. Order here does not affect selection; the orchestrator shuffles them.
         services.AddTransient<IArtProvider, ArtInstituteOfChicagoProvider>();

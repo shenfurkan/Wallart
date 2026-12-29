@@ -24,11 +24,23 @@ public partial class App
                 System.IO.File.Delete(shortcutPath);
             }
 
-            // Delete the downloaded/resized wallpaper cache.
+            // Ask before deleting downloaded wallpapers, matching the installer uninstall flow.
             var pictures = System.IO.Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Wallpaper Art");
+            var cacheDeleted = false;
             if (System.IO.Directory.Exists(pictures))
-                System.IO.Directory.Delete(pictures, true);
+            {
+                var answer = MessageBox.Show(
+                    $"Do you want to delete your saved wallpapers in\n{pictures}?",
+                    "WallArt Uninstall",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (answer == MessageBoxResult.Yes)
+                {
+                    System.IO.Directory.Delete(pictures, true);
+                    cacheDeleted = true;
+                }
+            }
 
             // Delete config and logs stored under AppData.
             var appData = System.IO.Path.Combine(
@@ -36,8 +48,9 @@ public partial class App
             if (System.IO.Directory.Exists(appData))
                 System.IO.Directory.Delete(appData, true);
 
+            var cacheMessage = cacheDeleted ? "Wallpaper cache deleted" : "Wallpaper cache kept";
             MessageBox.Show(
-                "WallArt has been successfully uninstalled.\n\n• Autostart shortcut removed\n• Wallpaper cache cleared\n• Configuration and logs deleted",
+                $"WallArt has been successfully uninstalled.\n\n• Autostart shortcut removed\n• {cacheMessage}\n• Configuration and logs deleted",
                 "WallArt Uninstalled",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);

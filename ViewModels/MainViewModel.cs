@@ -1,5 +1,6 @@
 using System;
 using System.Collections.ObjectModel;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,8 +25,10 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     private readonly ArtProviderOrchestrator _orchestrator;
     private readonly IImageProcessingService _imageService;
     private readonly IWallpaperManager _wallpaperManager;
+    private readonly UpdateService _updateService;
     private SmartScheduler _scheduler;
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _updateCts;
     private readonly DispatcherTimer _debugTimer;
     private readonly DateTime _processStartTime;
 
@@ -53,13 +56,15 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         ILogService logService,
         ArtProviderOrchestrator orchestrator,
         IImageProcessingService imageService,
-        IWallpaperManager wallpaperManager)
+        IWallpaperManager wallpaperManager,
+        UpdateService updateService)
     {
         _configService = configService;
         _logService = logService;
         _orchestrator = orchestrator;
         _imageService = imageService;
         _wallpaperManager = wallpaperManager;
+        _updateService = updateService;
 
         // Cache the process start time once instead of creating a Process object on every debug tick.
         using (var currentProcess = System.Diagnostics.Process.GetCurrentProcess())
@@ -119,6 +124,96 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         }
 
         _logService.LogInfo("WallArt initialized.");
+
+        // Check for a newer release shortly after startup and then once a day.
+        _updateCts = new CancellationTokenSource();
+        _ = Task.Run(() => UpdateLoopAsync(_updateCts.Token));
+    }
+
+    private async Task UpdateLoopAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        while (!token.IsCancellationRequested)
+        {
+            await CheckForUpdatesAsync(token);
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromHours(24), token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task CheckForUpdatesAsync(CancellationToken token)
+    {
+        try
+        {
+            var currentVersion = GetCurrentReleaseVersion();
+            if (currentVersion == null) return; // Dev/prerelease builds do not auto-update into releases.
+
+            var update = await _updateService.CheckForUpdateAsync(currentVersion, token);
+            if (update == null) return;
+
+            _logService.LogInfo($"Update available: {update.TagName} (current {currentVersion}).");
+
+            if (_updateService.WasRecentlyAttempted(update.Version))
+            {
+                _logService.LogInfo($"Skipping update {update.TagName}; an install was attempted recently.");
+                return;
+            }
+
+            var installerPath = await _updateService.DownloadUpdateAsync(update, token);
+            _updateService.MarkAttempt(update.Version);
+            _logService.LogInfo($"Installing update {update.TagName} in the background...");
+
+            var app = System.Windows.Application.Current;
+            if (app == null) return;
+
+            await app.Dispatcher.InvokeAsync(() =>
+            {
+                if (app.MainWindow is MainWindow mainWindow)
+                    mainWindow.IsExplicitClose = true;
+
+                _updateService.LaunchInstaller(installerPath);
+                app.Shutdown();
+            });
+            return;
+        }
+        catch (OperationCanceledException)
+        {
+            // App is shutting down.
+        }
+        catch (Exception ex)
+        {
+            _logService.LogWarning("Update check failed.", ex);
+        }
+    }
+
+    private static Version? GetCurrentReleaseVersion()
+    {
+        var info = typeof(MainViewModel).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (string.IsNullOrWhiteSpace(info)) return null;
+
+        // Versions like 0.0.0-dev are local/CI branch builds and should not update themselves.
+        if (info.Contains('-')) return null;
+
+        var versionPart = info.Split('+')[0];
+        if (!Version.TryParse(versionPart, out var version)) return null;
+
+        return new Version(version.Major, version.Minor, Math.Max(version.Build, 0), Math.Max(version.Revision, 0));
     }
 
     private void UpdateHistoryUi(ArtworkResult artwork)
@@ -233,6 +328,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         _debugTimer.Tick -= OnDebugTimerTick;
         _debugTimer.Stop();
         _cts?.Cancel();
+        _updateCts?.Cancel();
         _scheduler?.Dispose();
         GC.SuppressFinalize(this);
     }

@@ -20,6 +20,15 @@ public class ArtProviderOrchestrator
     private static readonly string[] _excludeWords =
         { "vase", "pottery", "ceramic", "vessel", "bowl", "plate", "cup", "dish", "urn", "jar", "pitcher" };
 
+    // These are only checked against the medium/type field, because words like "print"
+    // or "drawing" can legitimately appear in a painting's title.
+    private static readonly string[] _nonPaintingMediums =
+    {
+        "drawing", "sketch", "print", "engraving", "etching", "lithograph", "poster",
+        "photograph", "sculpture", "statue", "textile", "tapestry", "furniture",
+        "jewel", "manuscript", "map", "ceramic", "pottery"
+    };
+
     // Download guard: refuse images larger than 50 MB while streaming.
     private const long MaxImageBytes = 50L * 1024 * 1024;
 
@@ -62,10 +71,14 @@ public class ArtProviderOrchestrator
         // No provider is favoured; every enabled museum gets an equal chance each time.
         var shuffledProviders = activeProviders.OrderBy(_ => Random.Shared.Next()).ToList();
 
+        // Keep the retry budget in one place. Two attempts per provider is enough to
+        // survive a bad random page while keeping a failing network from stalling for minutes.
+        const int MaxAttemptsPerProvider = 2;
+
         foreach (var provider in shuffledProviders)
         {
             int attempts = 0;
-            while (attempts < 3)
+            while (attempts < MaxAttemptsPerProvider)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 attempts++;
@@ -78,12 +91,18 @@ public class ArtProviderOrchestrator
 
                     var titleLower = (artwork.Title ?? "").ToLowerInvariant();
                     var mediumLower = (artwork.Medium ?? "").ToLowerInvariant();
-                    if (_excludeWords.Any(w => titleLower.Contains(w) || mediumLower.Contains(w)))
-                        throw new Exception($"Skipping non-fine-art object '{artwork.Title}' ({artwork.Medium}).");
+                    if (_excludeWords.Any(w => titleLower.Contains(w) || mediumLower.Contains(w)) ||
+                        _nonPaintingMediums.Any(w => mediumLower.Contains(w)))
+                    {
+                        throw new Exception($"Skipping non-painting object '{artwork.Title}' ({artwork.Medium}).");
+                    }
 
+                    // New blacklist entries use "ProviderName|Id" to avoid IDs colliding
+                    // between museums; plain legacy IDs still match as before.
                     var blacklist = _configService.Current.BlacklistedArtworkIds;
-                    if (blacklist.Contains(artwork.Id))
-                        throw new Exception($"Skipping blacklisted artwork: {artwork.Id}");
+                    var compositeId = $"{artwork.ProviderName}|{artwork.Id}";
+                    if (blacklist.Contains(artwork.Id) || blacklist.Contains(compositeId))
+                        throw new Exception($"Skipping blacklisted artwork: {compositeId}");
 
                     _logService.LogInfo($"[{provider.ProviderName}] Selected: {artwork.Title} by {artwork.Artist}");
                     HttpResponseMessage response;
@@ -161,8 +180,8 @@ public class ArtProviderOrchestrator
                 catch (Exception ex)
                 {
                     // Keep every retry visible in the log file; the last one also gets the stack trace.
-                    if (attempts == 3)
-                        _logService.LogError($"[{provider.ProviderName}] Failed after 3 attempts: {ex.Message}", ex);
+                    if (attempts == MaxAttemptsPerProvider)
+                        _logService.LogError($"[{provider.ProviderName}] Failed after {attempts} attempts: {ex.Message}", ex);
                     else
                         _logService.LogWarning($"[{provider.ProviderName}] Attempt {attempts} failed: {ex.Message}");
                 }

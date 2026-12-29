@@ -43,8 +43,10 @@ public partial class MainViewModel
                 var newInterval = value == -1 ? TimeSpan.FromTicks(-1) : TimeSpan.FromMinutes(value);
                 _scheduler?.UpdateInterval(newInterval);
 
-                // Changing the schedule is an explicit user action, so fetch one now as well.
-                _ = UpdateWallpaperAsync();
+                // Changing the schedule is an explicit user action, so fetch one now as well,
+                // unless background fetching is paused.
+                if (!IsPaused)
+                    _ = UpdateWallpaperAsync();
             }
         }
     }

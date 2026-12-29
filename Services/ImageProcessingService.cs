@@ -19,29 +19,41 @@ namespace WallArt.Services;
 /// </summary>
 public class ImageProcessingService : IImageProcessingService, IDisposable
 {
-    private const int TargetWidth = 3840;
-    private const int TargetHeight = 2160;
-    private const long MaxPixels = (long)TargetWidth * TargetHeight * 2;
     private const long JpegQuality = 90L;
 
     private readonly string _cacheDirectory;
     private readonly ILogService _logService;
     private readonly IConfigurationService _configService;
+    private readonly int _targetWidth;
+    private readonly int _targetHeight;
     private readonly FontFamily _fontFamily;
     private readonly PrivateFontCollection? _fontCollection;
     private GCHandle _fontHandle;
 
     public ImageProcessingService(ILogService logService, IConfigurationService configService)
+        : this(logService, configService, GetDefaultCacheDirectory())
+    {
+    }
+
+    // Overload used by tests so they can write into a temporary folder and set a known target size.
+    internal ImageProcessingService(ILogService logService, IConfigurationService configService, string cacheDirectory, int targetWidth = 0, int targetHeight = 0)
     {
         _logService = logService;
         _configService = configService;
-
-        var pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
-        _cacheDirectory = Path.Combine(pictures, "Wallpaper Art");
+        _cacheDirectory = cacheDirectory;
         if (!Directory.Exists(_cacheDirectory))
         {
             Directory.CreateDirectory(_cacheDirectory);
         }
+
+        // Match the actual primary display instead of always generating a 4K file.
+        // Screen bounds are physical pixels on a DPI-aware WPF process.
+        if (targetWidth <= 0 || targetHeight <= 0)
+        {
+            (targetWidth, targetHeight) = GetPrimaryScreenSize();
+        }
+        _targetWidth = Math.Clamp(targetWidth, 640, 7680);
+        _targetHeight = Math.Clamp(targetHeight, 360, 4320);
 
         // Load the embedded Google Sans font from memory. GDI+ requires the font bytes
         // to stay at a fixed address for as long as the PrivateFontCollection is alive.
@@ -67,6 +79,28 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         }
     }
 
+    private static string GetDefaultCacheDirectory()
+    {
+        var pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+        return Path.Combine(pictures, "Wallpaper Art");
+    }
+
+    private static (int Width, int Height) GetPrimaryScreenSize()
+    {
+        try
+        {
+            var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds;
+            if (bounds is { Width: > 0, Height: > 0 })
+                return (bounds.Value.Width, bounds.Value.Height);
+        }
+        catch
+        {
+            // Fall through to the 1080p default if display information is unavailable.
+        }
+
+        return (1920, 1080);
+    }
+
     /// <summary>
     /// Decodes the downloaded bytes, fits them onto a 4K canvas, optionally draws the
     /// artwork info text, and writes the result into the local wallpaper cache.
@@ -82,13 +116,19 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         using var source = Image.FromStream(input, useEmbeddedColorManagement: false, validateImageData: false);
         if (source.Width <= 0 || source.Height <= 0)
             throw new InvalidOperationException("Unsupported or corrupted image data.");
-        if ((long)source.Width * source.Height > MaxPixels)
+
+        // Guard against decompression bombs relative to the chosen screen output size.
+        var maxPixels = (long)_targetWidth * _targetHeight * 2;
+        if ((long)source.Width * source.Height > maxPixels)
             throw new InvalidOperationException(
                 $"Security: image dimensions {source.Width}×{source.Height} exceed safe limit.");
 
-        _logService.LogInfo($"Processing image {source.Width}x{source.Height}: {metadata.Title} by {metadata.Artist}");
+        // Camera/phone exports often rely on the EXIF orientation flag instead of rotating pixels.
+        ApplyExifOrientation(source);
 
-        using var output = new Bitmap(TargetWidth, TargetHeight, PixelFormat.Format24bppRgb);
+        _logService.LogInfo($"Processing image {source.Width}x{source.Height} -> {_targetWidth}x{_targetHeight}: {metadata.Title} by {metadata.Artist}");
+
+        using var output = new Bitmap(_targetWidth, _targetHeight, PixelFormat.Format24bppRgb);
         using var graphics = Graphics.FromImage(output);
 
         // High-quality resampling and text smoothing; these are cheap for one image per update.
@@ -98,7 +138,7 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         graphics.CompositingQuality = CompositingQuality.HighQuality;
         graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-        var targetRatio = (double)TargetWidth / TargetHeight;
+        var targetRatio = (double)_targetWidth / _targetHeight;
         var sourceRatio = (double)source.Width / source.Height;
         var ratioDiff = Math.Abs(sourceRatio - targetRatio);
 
@@ -109,15 +149,15 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
 
         if (ratioDiff <= 0.50)
         {
-            var scale = Math.Max((double)TargetWidth / source.Width, (double)TargetHeight / source.Height);
-            var cropWidth = (float)(TargetWidth / scale);
-            var cropHeight = (float)(TargetHeight / scale);
+            var scale = Math.Max((double)_targetWidth / source.Width, (double)_targetHeight / source.Height);
+            var cropWidth = (float)(_targetWidth / scale);
+            var cropHeight = (float)(_targetHeight / scale);
             var srcX = (float)((source.Width - cropWidth) / 2);
             var srcY = (float)((source.Height - cropHeight) / 2);
 
             graphics.DrawImage(
                 source,
-                new Rectangle(0, 0, TargetWidth, TargetHeight),
+                new Rectangle(0, 0, _targetWidth, _targetHeight),
                 srcX,
                 srcY,
                 cropWidth,
@@ -127,11 +167,11 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         }
         else
         {
-            var scale = Math.Min((double)TargetWidth / source.Width, (double)TargetHeight / source.Height);
+            var scale = Math.Min((double)_targetWidth / source.Width, (double)_targetHeight / source.Height);
             var drawWidth = (int)Math.Round(source.Width * scale);
             var drawHeight = (int)Math.Round(source.Height * scale);
-            var x = (TargetWidth - drawWidth) / 2;
-            var y = (TargetHeight - drawHeight) / 2;
+            var x = (_targetWidth - drawWidth) / 2;
+            var y = (_targetHeight - drawHeight) / 2;
 
             graphics.Clear(Color.Black);
             graphics.DrawImage(
@@ -160,6 +200,41 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         _logService.LogInfo($"Image saved to cache: {filename}");
 
         return Task.FromResult(path);
+    }
+
+    // Rotate/flip the decoded bitmap when EXIF orientation says the image is stored sideways.
+    private void ApplyExifOrientation(Image image)
+    {
+        const int OrientationPropertyId = 0x0112;
+
+        try
+        {
+            if (!image.PropertyIdList.Contains(OrientationPropertyId)) return;
+
+            var property = image.GetPropertyItem(OrientationPropertyId);
+            if (property?.Value == null || property.Value.Length < 2) return;
+
+            var orientation = BitConverter.ToUInt16(property.Value, 0);
+            var transform = orientation switch
+            {
+                2 => RotateFlipType.RotateNoneFlipX,
+                3 => RotateFlipType.Rotate180FlipNone,
+                4 => RotateFlipType.Rotate180FlipX,
+                5 => RotateFlipType.Rotate90FlipX,
+                6 => RotateFlipType.Rotate90FlipNone,
+                7 => RotateFlipType.Rotate270FlipX,
+                8 => RotateFlipType.Rotate270FlipNone,
+                _ => RotateFlipType.RotateNoneFlipNone
+            };
+
+            if (transform != RotateFlipType.RotateNoneFlipNone)
+                image.RotateFlip(transform);
+        }
+        catch (Exception ex)
+        {
+            // A broken EXIF block should not stop the wallpaper from being generated.
+            _logService.LogWarning("Could not apply EXIF orientation; using the image as stored.", ex);
+        }
     }
 
     private static void SaveJpeg(Bitmap image, string path)
@@ -197,8 +272,8 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
     {
         try
         {
-            var imageWidth = TargetWidth;
-            var imageHeight = TargetHeight;
+            var imageWidth = _targetWidth;
+            var imageHeight = _targetHeight;
             var paddingX = imageWidth * 0.03f;
             var paddingY = imageHeight * 0.03f;
             var maxTextWidth = (imageWidth * 0.55f) - paddingX;

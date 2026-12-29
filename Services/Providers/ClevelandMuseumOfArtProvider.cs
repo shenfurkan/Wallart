@@ -70,14 +70,15 @@ public class ClevelandMuseumOfArtProvider : IArtProvider
         var date = GetString(art, "creation_date") ?? "";
         var medium = GetString(art, "technique") ?? "Painting";
 
-        // Prefer the web-sized image, fall back to the print image if that is missing.
+        // Prefer the higher-resolution print JPEG; the old web image was only ~730px wide
+        // and looked heavily upscaled on normal monitors. Web remains as a fallback.
         var imageUrl = string.Empty;
         if (art.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Object)
         {
-            if (images.TryGetProperty("web", out var webImage))
-                imageUrl = GetString(webImage, "url") ?? "";
-            if (string.IsNullOrEmpty(imageUrl) && images.TryGetProperty("print", out var printImage))
+            if (images.TryGetProperty("print", out var printImage))
                 imageUrl = GetString(printImage, "url") ?? "";
+            if (string.IsNullOrEmpty(imageUrl) && images.TryGetProperty("web", out var webImage))
+                imageUrl = GetString(webImage, "url") ?? "";
         }
 
         if (string.IsNullOrEmpty(imageUrl))

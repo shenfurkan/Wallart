@@ -35,8 +35,11 @@ jobs:
 
       # Self-contained single-file publish: the exe includes the .NET runtime,
       # so users do not need to install .NET separately.
+      - name: Run tests
+        run: dotnet run --project tests/WallArt.Tests/WallArt.Tests.csproj -c Release
+
       - name: Publish single-file executable
-        run: dotnet publish WallArt.csproj -c Release -r win-x64 --self-contained true -o publish
+        run: dotnet publish WallArt.csproj -c Release -r win-x64 --self-contained true -p:Version=${{ steps.version.outputs.version }} -o publish
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress

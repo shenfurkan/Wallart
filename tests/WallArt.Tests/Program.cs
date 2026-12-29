@@ -1,0 +1,466 @@
+using System.Collections.ObjectModel;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using WallArt.Models;
+using WallArt.Services;
+using WallArt.Services.Providers;
+
+// Small self-contained test runner so the repo has no test-framework dependency.
+// Run with: dotnet run --project tests/WallArt.Tests/WallArt.Tests.csproj -c Release
+internal static class Program
+{
+    private static int _passed;
+    private static int _failed;
+
+    private static async Task<int> Main()
+    {
+        await Run("Config.Validate clamps values and keeps midnight mode", TestConfigValidate);
+        await Run("Orchestrator skips history and repeats", TestOrchestratorSkipsHistory);
+        await Run("Orchestrator respects legacy and composite blacklist", TestOrchestratorBlacklist);
+        await Run("Orchestrator skips excluded objects and portrait images", TestOrchestratorFilters);
+        await Run("Orchestrator limits provider retries", TestOrchestratorRetryBudget);
+        await Run("Scheduler restarts after Stop and schedules midnight", TestSchedulerLifecycle);
+        await Run("ImageProcessing crops, pads, overlays text and matches target size", TestImageProcessing);
+        await Run("UpdateService checks release, verifies checksum and downloads", TestUpdateService);
+
+        Console.WriteLine($"\nTests: {_passed} passed, {_failed} failed");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static async Task Run(string name, Func<Task> test)
+    {
+        try
+        {
+            await test();
+            _passed++;
+            Console.WriteLine($"PASS {name}");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Console.WriteLine($"FAIL {name}: {ex.Message}");
+            Console.WriteLine(ex);
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static async Task WaitUntil(Func<bool> condition, int timeoutMs, string failureMessage)
+    {
+        var start = Environment.TickCount64;
+        while (!condition())
+        {
+            if (Environment.TickCount64 - start > timeoutMs)
+                throw new TimeoutException(failureMessage);
+            await Task.Delay(25);
+        }
+    }
+
+    // ---------- Config ----------
+
+    private static Task TestConfigValidate()
+    {
+        var config = new WallArtConfig
+        {
+            UpdateIntervalMinutes = 123,
+            CacheBounds = 5000,
+            BlacklistedArtworkIds = null!,
+            ProviderToggles = null!,
+            History = null!
+        };
+        config.Validate();
+        Assert(config.UpdateIntervalMinutes == 60, "Unknown interval should fall back to 60 minutes.");
+        Assert(config.CacheBounds == 1000, "CacheBounds should be clamped to 1000.");
+        Assert(config.BlacklistedArtworkIds != null && config.ProviderToggles != null && config.History != null,
+            "Null collections should be restored.");
+
+        var dailyConfig = new WallArtConfig
+        {
+            UpdateIntervalMinutes = -1,
+            History = Enumerable.Range(0, 150).Select(i => new ArtworkResult { Id = i.ToString() }).ToList()
+        };
+        dailyConfig.Validate();
+        Assert(dailyConfig.UpdateIntervalMinutes == -1, "Midnight interval (-1) should be preserved.");
+        Assert(dailyConfig.History.Count == WallArtConfig.MaxHistoryEntries, "History should be capped.");
+        return Task.CompletedTask;
+    }
+
+    // ---------- Orchestrator ----------
+
+    private static ArtworkResult MakeArt(string provider, string id, string title = "Test Painting", string medium = "Painting", string url = "https://example.test/image.png")
+        => new()
+        {
+            ProviderName = provider,
+            Id = id,
+            Title = title,
+            Artist = "Test Artist",
+            Medium = medium,
+            ImageUrl = url
+        };
+
+    private static byte[] MakePng(int width, int height)
+        => MakeImageBytes(width, height, Color.CornflowerBlue, ImageFormat.Png);
+
+    private static ArtProviderOrchestrator MakeOrchestrator(
+        FakeConfig config,
+        FakeLog log,
+        IArtProvider[] providers,
+        Func<HttpRequestMessage, HttpResponseMessage>? responder = null)
+    {
+        if (responder == null)
+            responder = _ => ImageResponse(MakePng(4, 2));
+
+        var client = new HttpClient(new FakeHandler(responder));
+        return new ArtProviderOrchestrator(providers, config, log, client);
+    }
+
+    private static HttpResponseMessage ImageResponse(byte[] bytes, string contentType = "image/png")
+    {
+        var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+    }
+
+    private static async Task TestOrchestratorSkipsHistory()
+    {
+        var config = new FakeConfig();
+        config.Current.History = new List<ArtworkResult> { MakeArt("Museum A", "1") };
+        var log = new FakeLog();
+        var provider = new FakeProvider("Museum A", MakeArt("Museum A", "1"), MakeArt("Museum A", "2"));
+        var orchestrator = MakeOrchestrator(config, log, new[] { provider });
+
+        var result = await orchestrator.GetNextArtworkAsync();
+        Assert(result.Metadata?.Id == "2", "Artwork already in history should be skipped.");
+        Assert(provider.Calls == 2, $"Expected 2 provider calls, got {provider.Calls}.");
+    }
+
+    private static async Task TestOrchestratorBlacklist()
+    {
+        var config = new FakeConfig();
+        config.Current.BlacklistedArtworkIds = new List<string> { "Museum A|42", "99" };
+        var log = new FakeLog();
+
+        var compositeProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "42"),
+            MakeArt("Museum A", "43"));
+        var compositeOrchestrator = MakeOrchestrator(config, log, new[] { compositeProvider });
+        var compositeResult = await compositeOrchestrator.GetNextArtworkAsync();
+        Assert(compositeResult.Metadata?.Id == "43", "Composite blacklist entry should block only that provider/id.");
+
+        var legacyProvider = new FakeProvider("Museum B",
+            MakeArt("Museum B", "99"),
+            MakeArt("Museum B", "100"));
+        var legacyOrchestrator = MakeOrchestrator(config, log, new[] { legacyProvider });
+        var legacyResult = await legacyOrchestrator.GetNextArtworkAsync();
+        Assert(legacyResult.Metadata?.Id == "100", "Legacy plain blacklist ID should still block by ID.");
+    }
+
+    private static async Task TestOrchestratorFilters()
+    {
+        var log = new FakeLog();
+        var good = MakeArt("Museum A", "good", url: "https://example.test/landscape.png");
+
+        // Excluded decorative object should be skipped for the next good painting.
+        var vaseProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "vase", title: "Blue Vase"),
+            good);
+        var vaseResult = await MakeOrchestrator(new FakeConfig(), log, new[] { vaseProvider })
+            .GetNextArtworkAsync();
+        Assert(vaseResult.Metadata?.Id == "good", "Vase candidate should be skipped.");
+
+        // Non-painting medium (e.g. a drawing returned by a museum) should have lower priority.
+        var drawingProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "drawing", title: "Study", medium: "Charcoal drawing"),
+            good);
+        var drawingResult = await MakeOrchestrator(new FakeConfig(), log, new[] { drawingProvider })
+            .GetNextArtworkAsync();
+        Assert(drawingResult.Metadata?.Id == "good", "Drawing medium should be skipped.");
+
+        // Portrait image bytes should be rejected when horizontal preference is enabled.
+        var portraitProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "portrait", url: "https://example.test/portrait.png"),
+            good);
+        var portraitBytes = MakePng(2, 4);
+        var landscapeBytes = MakePng(4, 2);
+        var portraitResult = await MakeOrchestrator(new FakeConfig(), log, new[] { portraitProvider }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("portrait") ? ImageResponse(portraitBytes) : ImageResponse(landscapeBytes);
+        }).GetNextArtworkAsync();
+        Assert(portraitResult.Metadata?.Id == "good", "Portrait image should be skipped.");
+    }
+
+    private static async Task TestOrchestratorRetryBudget()
+    {
+        var config = new FakeConfig();
+        var log = new FakeLog();
+        var provider = new FakeProviderName("Broken") { AlwaysFail = true };
+        var orchestrator = MakeOrchestrator(config, log, new[] { provider });
+
+        var result = await orchestrator.GetNextArtworkAsync();
+        Assert(result.Metadata == null && result.ImageBytes == null, "All failures should return nulls.");
+        Assert(provider.Calls == 2, $"Provider should be called exactly 2 times, got {provider.Calls}.");
+    }
+
+    // ---------- Scheduler ----------
+
+    private static async Task TestSchedulerLifecycle()
+    {
+        var log = new FakeLog();
+        int count = 0;
+
+        using (var scheduler = new SmartScheduler(
+                   async () => { Interlocked.Increment(ref count); await Task.CompletedTask; },
+                   TimeSpan.FromMilliseconds(120),
+                   log))
+        {
+            scheduler.Start();
+            await WaitUntil(() => Volatile.Read(ref count) >= 1, 2000, "Scheduler did not fire after Start.");
+
+            scheduler.Stop();
+            await Task.Delay(200);
+            var afterStop = Volatile.Read(ref count);
+            await Task.Delay(350);
+            Assert(Volatile.Read(ref count) == afterStop, "Scheduler should not fire while stopped.");
+
+            scheduler.Start();
+            await WaitUntil(() => Volatile.Read(ref count) > afterStop, 2000, "Scheduler did not restart after Stop.");
+        }
+
+        using (var midnight = new SmartScheduler(() => Task.CompletedTask, TimeSpan.FromTicks(-1), log))
+        {
+            midnight.Start();
+            var next = midnight.NextRunTime;
+            Assert(next > DateTime.Now, "Midnight schedule should be in the future.");
+            Assert(next.Date == DateTime.Now.Date.AddDays(1), "Midnight schedule should point to tomorrow.");
+            Assert(next.Hour == 0 && next.Minute == 0 && next.Second == 0, "Midnight next run should be 00:00:00.");
+        }
+
+        await Task.CompletedTask;
+    }
+
+    // ---------- Image processing ----------
+
+    private static byte[] MakeImageBytes(int width, int height, Color color, ImageFormat format)
+    {
+        using var bmp = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(color);
+        }
+        using var ms = new MemoryStream();
+        bmp.Save(ms, format);
+        return ms.ToArray();
+    }
+
+    private static async Task TestImageProcessing()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "WallArtTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var log = new FakeLog();
+            var config = new FakeConfig();
+
+            using var service = new ImageProcessingService(log, config, tempDir, 3840, 2160);
+
+            var landscapeBytes = MakeImageBytes(800, 500, Color.CornflowerBlue, ImageFormat.Jpeg);
+            var landscapeMeta = new ArtworkResult
+            {
+                Id = "landscape-test",
+                Title = "A Long Painting Title That Should Wrap Over Multiple Lines Nicely",
+                Artist = "Test Artist",
+                ProviderName = "Test Museum"
+            };
+            var landscapePath = await service.ProcessAndSaveArtworkAsync(landscapeBytes, landscapeMeta, default, showText: true);
+            Assert(File.Exists(landscapePath), "Landscape output file was not created.");
+            using (var img = Image.FromFile(landscapePath))
+            {
+                Assert(img.Width == 3840 && img.Height == 2160, $"Expected 3840x2160, got {img.Width}x{img.Height}.");
+            }
+            Assert(log.Entries.All(e => !e.Message.Contains("Could not draw")),
+                "Text overlay should not fail on the embedded font.");
+
+            var portraitBytes = MakeImageBytes(400, 600, Color.IndianRed, ImageFormat.Jpeg);
+            var portraitMeta = new ArtworkResult { Id = "portrait-test", Title = "Portrait", Artist = "Artist", ProviderName = "Museum" };
+            var portraitPath = await service.ProcessAndSaveArtworkAsync(portraitBytes, portraitMeta, default, showText: false);
+            using (var bmp = new Bitmap(portraitPath))
+            {
+                Assert(bmp.Width == 3840 && bmp.Height == 2160, "Portrait output should use target dimensions.");
+                var corner = bmp.GetPixel(10, 10);
+                Assert(corner.R < 20 && corner.G < 20 && corner.B < 20, "Portrait image should be letterboxed on black.");
+            }
+
+            // A smaller screen target should produce a smaller file instead of always 4K.
+            using var service1080 = new ImageProcessingService(log, config, tempDir, 1920, 1080);
+            var smallMeta = new ArtworkResult { Id = "small-target", Title = "Small", Artist = "Artist", ProviderName = "Museum" };
+            var smallPath = await service1080.ProcessAndSaveArtworkAsync(landscapeBytes, smallMeta, default, showText: false);
+            using (var img = Image.FromFile(smallPath))
+            {
+                Assert(img.Width == 1920 && img.Height == 1080, $"Expected 1920x1080, got {img.Width}x{img.Height}.");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    // ---------- Update service ----------
+
+    private static async Task TestUpdateService()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "WallArtUpdateTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var installerBytes = Encoding.UTF8.GetBytes("fake installer payload");
+            var hash = Convert.ToHexString(SHA256.HashData(installerBytes)).ToLowerInvariant();
+            var releaseJson = $$"""
+            {
+              "tag_name": "v2.0.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                { "name": "WallArt.exe", "browser_download_url": "https://example.test/WallArt.exe" },
+                { "name": "WallArt_v2.0.0_Setup.exe", "browser_download_url": "https://example.test/WallArt_v2.0.0_Setup.exe", "digest": "sha256:{{hash}}" }
+              ]
+            }
+            """;
+
+            var log = new FakeLog();
+            var handler = new FakeHandler(request =>
+            {
+                var uri = request.RequestUri?.ToString() ?? "";
+                if (uri.Contains("api.github.com"))
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(releaseJson, Encoding.UTF8, "application/json")
+                    };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(installerBytes)
+                };
+            });
+
+            using var client = new HttpClient(handler);
+            var service = new UpdateService(client, log, tempDir);
+
+            Assert(UpdateService.TryParseVersion("v1.6.1", out var parsed) && parsed == new Version(1, 6, 1, 0), "Version parser failed.");
+            Assert(!UpdateService.TryParseVersion("not-a-version", out _), "Invalid version should not parse.");
+
+            var noUpdate = await service.CheckForUpdateAsync(new Version(2, 0, 0));
+            Assert(noUpdate == null, "Same version should not be reported as an update.");
+
+            var update = await service.CheckForUpdateAsync(new Version(1, 6, 1));
+            Assert(update != null, "Newer release should be found.");
+            Assert(update!.TagName == "v2.0.0", "Wrong release tag.");
+            Assert(update.AssetName == "WallArt_v2.0.0_Setup.exe", "Wrong installer asset selected.");
+            Assert(!string.IsNullOrEmpty(update.Sha256), "Digest should be parsed.");
+
+            var downloaded = await service.DownloadUpdateAsync(update);
+            Assert(File.Exists(downloaded), "Installer was not saved.");
+            Assert(File.ReadAllBytes(downloaded).SequenceEqual(installerBytes), "Downloaded bytes differ.");
+            Assert(!File.Exists(downloaded + ".part"), "Partial file should be cleaned up.");
+            File.Delete(downloaded);
+
+            var badDigestUpdate = update with { Sha256 = new string('0', 64) };
+            var threw = false;
+            try
+            {
+                await service.DownloadUpdateAsync(badDigestUpdate);
+            }
+            catch (InvalidOperationException)
+            {
+                threw = true;
+            }
+            Assert(threw, "Checksum mismatch should fail the update.");
+            Assert(!File.Exists(downloaded) && !File.Exists(downloaded + ".part"), "Bad download should not leave files behind.");
+
+            Assert(!service.WasRecentlyAttempted(new Version(2, 0, 0)), "Attempt marker should not exist yet.");
+            service.MarkAttempt(new Version(2, 0, 0));
+            Assert(service.WasRecentlyAttempted(new Version(2, 0, 0)), "Attempt marker should block repeated installs.");
+            Assert(!service.WasRecentlyAttempted(new Version(2, 0, 1)), "Other versions should not be blocked.");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    // ---------- Test doubles ----------
+
+    private sealed class FakeLog : ILogService
+    {
+        public ObservableCollection<string> Logs { get; } = new();
+        public string LogFilePath => "test.log";
+        public List<(string Level, string Message)> Entries { get; } = new();
+
+        public void Log(string message) => LogInfo(message);
+        public void LogInfo(string message) => Entries.Add(("INFO", message));
+        public void LogWarning(string message, Exception? exception = null) => Entries.Add(("WARN", message));
+        public void LogError(string message, Exception? exception = null) => Entries.Add(("ERROR", message));
+    }
+
+    private sealed class FakeConfig : IConfigurationService
+    {
+        public WallArtConfig Current { get; set; } = new();
+        public string? ConfigLoadWarning => null;
+        public void Update(Action<WallArtConfig> updateAction) => updateAction(Current);
+    }
+
+    private sealed class FakeProvider : IArtProvider
+    {
+        private readonly Queue<ArtworkResult> _queue;
+        public string ProviderName { get; }
+        public int Calls { get; private set; }
+
+        public FakeProvider(string name, params ArtworkResult[] results)
+        {
+            ProviderName = name;
+            _queue = new Queue<ArtworkResult>(results);
+        }
+
+        public Task<ArtworkResult> FetchHorizontalArtworkAsync(CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            if (_queue.Count == 0)
+                throw new Exception("No more fake artworks.");
+            return Task.FromResult(_queue.Dequeue());
+        }
+    }
+
+    private sealed class FakeProviderName : IArtProvider
+    {
+        public bool AlwaysFail { get; init; }
+        public string ProviderName { get; }
+        public int Calls { get; private set; }
+
+        public FakeProviderName(string name) => ProviderName = name;
+
+        public Task<ArtworkResult> FetchHorizontalArtworkAsync(CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            if (AlwaysFail) throw new Exception("Simulated provider failure.");
+            return Task.FromResult(MakeArt(ProviderName, "1"));
+        }
+    }
+
+    private sealed class FakeHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+
+        public FakeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) => _responder = responder;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(_responder(request));
+    }
+}

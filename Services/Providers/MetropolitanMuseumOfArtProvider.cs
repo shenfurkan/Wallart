@@ -73,6 +73,14 @@ public class MetropolitanMuseumOfArtProvider : IArtProvider
                 ? prop.GetString()
                 : null;
 
+        // Guard against non-painting records sneaking through the medium search filter.
+        var classification = GetString(root, "classification");
+        if (!string.IsNullOrEmpty(classification) &&
+            !classification.Contains("Paint", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new Exception($"Skipping non-painting object ({classification}).");
+        }
+
         var imageUrl = GetString(root, "primaryImage");
         if (string.IsNullOrEmpty(imageUrl))
             imageUrl = GetString(root, "primaryImageSmall");

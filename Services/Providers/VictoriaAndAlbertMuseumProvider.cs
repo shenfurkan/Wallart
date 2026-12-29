@@ -43,7 +43,21 @@ public class VictoriaAndAlbertMuseumProvider : IArtProvider
         if (count == 0)
             throw new Exception("No artworks found.");
 
-        var record = records[Random.Shared.Next(count)];
+        // Full-text q=painting can also match drawings, prints or decorative objects that
+        // merely mention a painting. Keep only records whose object type is actually a painting.
+        var paintingIndices = new System.Collections.Generic.List<int>();
+        for (var i = 0; i < count; i++)
+        {
+            var candidate = records[i];
+            var objectType = candidate.TryGetProperty("objectType", out var ot) ? ot.GetString() ?? "" : "";
+            if (objectType.Contains("painting", StringComparison.OrdinalIgnoreCase))
+                paintingIndices.Add(i);
+        }
+
+        if (paintingIndices.Count == 0)
+            throw new Exception("No paintings found on this page.");
+
+        var record = records[paintingIndices[Random.Shared.Next(paintingIndices.Count)]];
 
         // systemNumber is already alphanumeric, but sanitize it anyway since it becomes a filename ID.
         var id = SecurityHelper.SanitizeId(record.GetProperty("systemNumber").GetString());

@@ -23,6 +23,8 @@ WallArt runs quietly in the background and updates your desktop wallpaper on a c
 - **System Tray Integration** Minimizes perfectly to the system tray, running unobtrusively in the background without cluttering the taskbar.
 - **Optional Text Overlay** Toggle artwork metadata (title, artist, source) on or off directly from the Dashboard. Changes apply to the next wallpaper fetch.
 - **Horizontal Image Priority** Optionally filter out portrait oriented artworks so only landscape images are set as your wallpaper
+- **Automatic Updates** Checks GitHub Releases at startup and once a day; newer installers download and install in the background, then WallArt restarts in the tray
+- **Screen-Aware Sizing** Wallpapers are rendered at the primary display's resolution and aspect ratio instead of always being upscaled to 4K
 
 ---
 
@@ -63,6 +65,16 @@ WallArt.exe --uninstall
 ```
 
 This removes the autostart shortcut, local configuration and logs. The installer asks whether to keep or delete the image cache.
+
+## Development
+
+```powershell
+# Run the self-contained test suite
+dotnet run --project tests/WallArt.Tests/WallArt.Tests.csproj -c Release
+
+# Build a local release exe
+dotnet publish WallArt.csproj -c Release -r win-x64 --self-contained true -o publish
+```
 
 ## Data & Privacy
 

@@ -93,6 +93,10 @@ public class WallpaperManager : IWallpaperManager
             var desktopWallpaper = (IDesktopWallpaper)new DesktopWallpaperClass();
             try
             {
+                // Our generated image already matches the screen aspect/size; Fill avoids
+                // Windows applying its own extra stretch/fit scaling on top of that.
+                desktopWallpaper.SetPosition(4);
+
                 uint monitorCount = desktopWallpaper.GetMonitorDevicePathCount();
 
                 for (uint i = 0; i < monitorCount; i++)
