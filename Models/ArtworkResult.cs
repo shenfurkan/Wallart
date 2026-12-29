@@ -1,5 +1,9 @@
 namespace WallArt.Models;
 
+/// <summary>
+/// Minimal artwork metadata returned by the museum providers. It is stored in
+/// config history and used for both the wallpaper text overlay and the History tab.
+/// </summary>
 public class ArtworkResult
 {
     public string Id { get; set; } = string.Empty;

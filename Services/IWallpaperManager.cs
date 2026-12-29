@@ -1,5 +1,6 @@
 namespace WallArt.Services;
 
+/// <summary>Windows desktop wallpaper operations, cache housekeeping and autostart setup.</summary>
 public interface IWallpaperManager
 {
     void SetWallpaper(string imagePath);

@@ -4,15 +4,17 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using WallArt.Models;
-using WallArt.Services;
 
 namespace WallArt.Services.Providers;
 
+/// <summary>
+/// Fetches paintings from the Cleveland Museum of Art open access API.
+/// The API returns the real total in the response, so the random skip stays in range.
+/// </summary>
 public class ClevelandMuseumOfArtProvider : IArtProvider
 {
     private readonly HttpClient _httpClient;
     private readonly ILogService _logService;
-
 
     public string ProviderName => "Cleveland Museum of Art";
 
@@ -24,12 +26,24 @@ public class ClevelandMuseumOfArtProvider : IArtProvider
 
     public async Task<ArtworkResult> FetchHorizontalArtworkAsync(CancellationToken cancellationToken = default)
     {
-        _logService.Log($"[{ProviderName}] Fetching artworks...");
-        // Skip the count pre-flight — cap offset at 5000 (well within available records).
-        var skip = Random.Shared.Next(5000);
+        _logService.LogInfo($"[{ProviderName}] Fetching artworks...");
+        const string baseUrl = "https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&type=Painting&limit=1";
 
-        var url = $"https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&type=Painting&limit=1&skip={skip}";
-        var response = await _httpClient.GetAsync(url, cancellationToken);
+        // Read the current total first so the random skip never points past the end.
+        using var countResponse = await _httpClient.GetAsync($"{baseUrl}&skip=0", cancellationToken);
+        countResponse.EnsureSuccessStatusCode();
+        using var countDoc = JsonDocument.Parse(await countResponse.Content.ReadAsStringAsync(cancellationToken));
+        var total = countDoc.RootElement.TryGetProperty("info", out var info) &&
+                    info.TryGetProperty("total", out var totalProp) &&
+                    totalProp.TryGetInt32(out var totalValue)
+            ? totalValue
+            : 0;
+        if (total <= 0)
+            throw new Exception("No artworks found.");
+
+        var skip = Random.Shared.Next(total);
+        _logService.LogInfo($"[{ProviderName}] Picking offset {skip} of {total}...");
+        using var response = await _httpClient.GetAsync($"{baseUrl}&skip={skip}", cancellationToken);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -38,28 +52,34 @@ public class ClevelandMuseumOfArtProvider : IArtProvider
         if (data.GetArrayLength() == 0)
             throw new Exception("No artworks found.");
 
+        static string? GetString(JsonElement element, string propertyName) =>
+            element.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+                ? prop.GetString()
+                : null;
+
         var art = data[0];
         var id = art.GetProperty("id").GetInt32().ToString();
-        var title = art.GetProperty("title").GetString() ?? "Unknown";
+        var title = GetString(art, "title") ?? "Unknown";
         var artist = "Unknown";
-        if (art.TryGetProperty("creators", out var creators) && creators.GetArrayLength() > 0)
+        if (art.TryGetProperty("creators", out var creators) &&
+            creators.ValueKind == JsonValueKind.Array &&
+            creators.GetArrayLength() > 0)
         {
-             artist = creators[0].GetProperty("description").GetString() ?? "Unknown";
+            artist = GetString(creators[0], "description") ?? "Unknown";
         }
-        var date = art.GetProperty("creation_date").GetString() ?? "";
-        var medium = art.GetProperty("technique").GetString() ?? "Painting";
-        
-        var images = art.GetProperty("images");
+        var date = GetString(art, "creation_date") ?? "";
+        var medium = GetString(art, "technique") ?? "Painting";
+
+        // Prefer the web-sized image, fall back to the print image if that is missing.
         var imageUrl = string.Empty;
-        if (images.TryGetProperty("web", out var webImage))
+        if (art.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Object)
         {
-            imageUrl = webImage.GetProperty("url").GetString() ?? "";
+            if (images.TryGetProperty("web", out var webImage))
+                imageUrl = GetString(webImage, "url") ?? "";
+            if (string.IsNullOrEmpty(imageUrl) && images.TryGetProperty("print", out var printImage))
+                imageUrl = GetString(printImage, "url") ?? "";
         }
-        else if (images.TryGetProperty("print", out var printImage))
-        {
-            imageUrl = printImage.GetProperty("url").GetString() ?? "";
-        }
-        
+
         if (string.IsNullOrEmpty(imageUrl))
             throw new Exception("No suitable image found.");
 

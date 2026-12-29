@@ -5,21 +5,27 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
-using SixLabors.ImageSharp;
 using WallArt.Models;
 
 namespace WallArt.Services.Providers;
 
+/// <summary>
+/// Coordinates the museum providers and image download. The UI only asks for
+/// "the next artwork"; this class shuffles providers, filters candidates and
+/// returns the first usable painting that is not in recent history.
+/// </summary>
 public class ArtProviderOrchestrator
 {
-    // Static to avoid re-allocating this array on every wallpaper-change attempt
+    // Titles/mediums containing these words are decorative objects rather than paintings.
     private static readonly string[] _excludeWords =
         { "vase", "pottery", "ceramic", "vessel", "bowl", "plate", "cup", "dish", "urn", "jar", "pitcher" };
+
+    // Download guard: refuse images larger than 50 MB while streaming.
+    private const long MaxImageBytes = 50L * 1024 * 1024;
 
     private readonly IEnumerable<IArtProvider> _providers;
     private readonly IConfigurationService _configService;
     private readonly ILogService _logService;
-
     private readonly HttpClient _httpClient;
 
     public ArtProviderOrchestrator(IEnumerable<IArtProvider> providers, IConfigurationService configService, ILogService logService, HttpClient httpClient)
@@ -30,61 +36,60 @@ public class ArtProviderOrchestrator
         _httpClient = httpClient;
     }
 
+    /// <summary>
+    /// Picks a provider at random, fetches a candidate artwork and downloads its image.
+    /// Recent history is skipped to avoid showing the same piece over and over.
+    /// </summary>
     public async Task<(ArtworkResult? Metadata, byte[]? ImageBytes)> GetNextArtworkAsync(CancellationToken cancellationToken = default)
     {
-            var activeToggles = _configService.Current.ProviderToggles;
-            var activeProviders = _providers.Where(p => 
-                !activeToggles.TryGetValue(p.ProviderName, out var isEnabled) || isEnabled).ToList();
+        // Only use providers the user left enabled in settings.
+        var activeToggles = _configService.Current.ProviderToggles;
+        var activeProviders = _providers.Where(p =>
+            !activeToggles.TryGetValue(p.ProviderName, out var isEnabled) || isEnabled).ToList();
 
-            if (!activeProviders.Any())
-            {
-                _logService.Log("All providers are disabled in settings.");
-                return (null, null);
-            }
+        if (!activeProviders.Any())
+        {
+            _logService.LogWarning("All providers are disabled in settings.");
+            return (null, null);
+        }
 
-            var isPreferred = Random.Shared.Next(100) < 80;
-            List<IArtProvider> shuffledProviders;
-            
-            if (isPreferred)
-            {
-                var preferred = activeProviders.Where(p => p.ProviderName.Contains("Chicago") || p.ProviderName.Contains("Metropolitan"))
-                                          .OrderBy(_ => Random.Shared.Next()).ToList();
-                var others = activeProviders.Where(p => !p.ProviderName.Contains("Chicago") && !p.ProviderName.Contains("Metropolitan"))
-                                       .OrderBy(_ => Random.Shared.Next()).ToList();
-                shuffledProviders = preferred.Concat(others).ToList();
-            }
-            else
-            {
-                shuffledProviders = activeProviders.OrderBy(_ => Random.Shared.Next()).ToList();
-            }
+        // Avoid repeating recent artworks; also prevents duplicates within this fetch run.
+        // Provider name is part of the key because IDs can overlap between museums.
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _configService.Current.History.Take(WallArtConfig.MaxHistoryEntries))
+            seen.Add($"{item.ProviderName}|{item.Id}");
 
-            foreach (var provider in shuffledProviders)
+        // No provider is favoured; every enabled museum gets an equal chance each time.
+        var shuffledProviders = activeProviders.OrderBy(_ => Random.Shared.Next()).ToList();
+
+        foreach (var provider in shuffledProviders)
+        {
+            int attempts = 0;
+            while (attempts < 3)
             {
-                int attempts = 0;
-                while (attempts < 3)
+                cancellationToken.ThrowIfCancellationRequested();
+                attempts++;
+                try
                 {
-                    attempts++;
-                    try
-                    {
-                        var artwork = await provider.FetchHorizontalArtworkAsync(cancellationToken);
-                        
-                        var titleLower = artwork.Title.ToLower();
-                        var mediumLower = artwork.Medium.ToLower();
-                        if (_excludeWords.Any(w => titleLower.Contains(w) || mediumLower.Contains(w)))
-                        {
-                            throw new Exception($"Skipping non-fine-art object '{artwork.Title}' ({artwork.Medium}).");
-                        }
-                        
-                        var blacklist = _configService.Current.BlacklistedArtworkIds;
-                        if (blacklist.Contains(artwork.Id))
-                        {
-                            throw new Exception($"Skipping blacklisted artwork: {artwork.Id}");
-                        }
+                    var artwork = await provider.FetchHorizontalArtworkAsync(cancellationToken);
 
-                    _logService.Log($"[{provider.ProviderName}] Selected: {artwork.Title} by {artwork.Artist}");
+                    if (!seen.Add($"{artwork.ProviderName}|{artwork.Id}"))
+                        throw new Exception($"Skipping recent/duplicate artwork: {artwork.Title}");
+
+                    var titleLower = (artwork.Title ?? "").ToLowerInvariant();
+                    var mediumLower = (artwork.Medium ?? "").ToLowerInvariant();
+                    if (_excludeWords.Any(w => titleLower.Contains(w) || mediumLower.Contains(w)))
+                        throw new Exception($"Skipping non-fine-art object '{artwork.Title}' ({artwork.Medium}).");
+
+                    var blacklist = _configService.Current.BlacklistedArtworkIds;
+                    if (blacklist.Contains(artwork.Id))
+                        throw new Exception($"Skipping blacklisted artwork: {artwork.Id}");
+
+                    _logService.LogInfo($"[{provider.ProviderName}] Selected: {artwork.Title} by {artwork.Artist}");
                     HttpResponseMessage response;
-                    if (artwork.ImageUrl.Contains("artic.edu"))
+                    if (artwork.ImageUrl.Contains("artic.edu", StringComparison.OrdinalIgnoreCase))
                     {
+                        // AIC's image CDN is picky about client headers, so send a full browser-like set.
                         using var request = new HttpRequestMessage(HttpMethod.Get, artwork.ImageUrl);
                         request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36");
                         request.Headers.TryAddWithoutValidation("AIC-User-Agent", "WallArtClient/1.1 (contact: je.s.se.ldial.4@gmail.com)");
@@ -105,6 +110,8 @@ public class ArtProviderOrchestrator
                         if (!ct.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
                             throw new Exception($"Unexpected Content-Type '{ct}' — expected an image.");
 
+                        // Stream into memory with a hard size cap, then check orientation once we have
+                        // enough bytes for GDI+ to read the image header.
                         using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
                         using var ms = new MemoryStream();
                         byte[] buffer = new byte[8192];
@@ -114,51 +121,76 @@ public class ArtProviderOrchestrator
                         while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
                         {
                             ms.Write(buffer, 0, bytesRead);
+                            if (ms.Length > MaxImageBytes)
+                                throw new Exception("Image exceeds 50 MB limit.");
+
                             if (!identified && ms.Length >= 8192 && _configService.Current.PreferHorizontalImages)
                             {
-                                ms.Position = 0;
-                                var info = Image.Identify(ms);
-                                ms.Position = ms.Length; // restore
-                                if (info != null)
+                                var size = TryReadImageSize(ms);
+                                if (size is { } imageSize)
                                 {
                                     identified = true;
-                                    if (info.Width < info.Height)
+                                    if (imageSize.Width < imageSize.Height)
                                     {
-                                        throw new Exception($"Skipping portrait image {info.Width}×{info.Height} — retrying.");
+                                        throw new Exception($"Skipping portrait image {imageSize.Width}×{imageSize.Height} — retrying.");
                                     }
                                 }
                             }
                         }
 
-                        // One last check in case the image was very small or identify failed earlier
+                        // One last check in case the image was very small or identify failed earlier.
                         if (!identified && _configService.Current.PreferHorizontalImages)
                         {
-                            ms.Position = 0;
-                            var info = Image.Identify(ms);
-                            if (info != null && info.Width < info.Height)
+                            var size = TryReadImageSize(ms);
+                            if (size is { } imageSize && imageSize.Width < imageSize.Height)
                             {
-                                throw new Exception($"Skipping portrait image {info.Width}×{info.Height} — retrying.");
+                                throw new Exception($"Skipping portrait image {imageSize.Width}×{imageSize.Height} — retrying.");
                             }
                         }
-                        
+
                         bytes = ms.ToArray();
                     }
-                    if (artwork.ImageUrl.Contains("artic.edu"))
-                    {
-                        _logService.Log($"[{provider.ProviderName}] Downloaded {bytes.Length / 1024}KB");
-                    }
 
+                    _logService.LogInfo($"[{provider.ProviderName}] Downloaded {bytes.Length / 1024} KB");
                     return (artwork, bytes);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
+                    // Keep every retry visible in the log file; the last one also gets the stack trace.
                     if (attempts == 3)
-                        _logService.Log($"[{provider.ProviderName}] Failed after 3 attempts: {ex.Message}");
+                        _logService.LogError($"[{provider.ProviderName}] Failed after 3 attempts: {ex.Message}", ex);
+                    else
+                        _logService.LogWarning($"[{provider.ProviderName}] Attempt {attempts} failed: {ex.Message}");
                 }
             }
         }
-        
-        _logService.Log("All providers failed.");
+
+        _logService.LogError("All providers failed.");
         return (null, null);
+    }
+
+    // GDI+ only needs the image header when validateImageData is false, so this is cheap
+    // enough to call while the download is still streaming. Position is always restored.
+    private static System.Drawing.Size? TryReadImageSize(MemoryStream stream)
+    {
+        var position = stream.Position;
+        try
+        {
+            stream.Position = 0;
+            using var image = System.Drawing.Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: false);
+            return image.Size;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            stream.Position = position;
+        }
     }
 }

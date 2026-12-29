@@ -3,6 +3,10 @@ using System.Windows.Input;
 
 namespace WallArt.Commands;
 
+/// <summary>
+/// Small ICommand implementation used by the view model. CanExecuteChanged is
+/// tied to CommandManager.RequerySuggested, which is enough for this app's buttons.
+/// </summary>
 public class RelayCommand : ICommand
 {
     private readonly Action<object?> _execute;

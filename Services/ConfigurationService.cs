@@ -6,8 +6,17 @@ using WallArt.Models;
 
 namespace WallArt.Services;
 
+/// <summary>
+/// Loads and saves WallArtConfig under %APPDATA%\WallArt\config.json.
+/// Updates work on a cloned config and replace the file atomically, so a crash
+/// during save cannot leave a half-written config behind.
+/// </summary>
 public class ConfigurationService : IConfigurationService
 {
+    // Reused across calls; MaxDepth keeps crafted config JSON from exhausting the stack.
+    private static readonly JsonSerializerOptions ReadOptions = new() { MaxDepth = 8 };
+    private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true, MaxDepth = 8 };
+
     private readonly string _configPath;
     private readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim();
     private WallArtConfig _currentConfig;
@@ -20,16 +29,23 @@ public class ConfigurationService : IConfigurationService
         get
         {
             _lock.EnterReadLock();
-            try   { return _currentConfig; }
-            finally { _lock.ExitReadLock(); }
+            try
+            {
+                return _currentConfig;
+            }
+            finally
+            {
+                _lock.ExitReadLock();
+            }
         }
     }
 
     public ConfigurationService()
     {
+        // Store config alongside logs in the roaming AppData folder for this user.
         var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         var dir = Path.Combine(appData, "WallArt");
-        Directory.CreateDirectory(dir); // no-op if already exists
+        Directory.CreateDirectory(dir);
         _configPath = Path.Combine(dir, "config.json");
         _currentConfig = LoadConfig();
     }
@@ -41,7 +57,7 @@ public class ConfigurationService : IConfigurationService
 
         try
         {
-            // Fix 8: Reject oversized config files before reading into memory
+            // Reject oversized config files before reading into memory
             var fileInfo = new FileInfo(_configPath);
             if (fileInfo.Length > 5 * 1024 * 1024)
             {
@@ -50,9 +66,8 @@ public class ConfigurationService : IConfigurationService
             }
 
             var json = File.ReadAllText(_configPath);
-            // Fix 8: Bounded JSON depth prevents stack exhaustion from crafted configs
-            var opts = new JsonSerializerOptions { MaxDepth = 8 };
-            var config = JsonSerializer.Deserialize<WallArtConfig>(json, opts);
+            // Bounded JSON depth prevents stack exhaustion from crafted configs
+            var config = JsonSerializer.Deserialize<WallArtConfig>(json, ReadOptions);
             if (config != null)
             {
                 config.Validate();
@@ -74,20 +89,16 @@ public class ConfigurationService : IConfigurationService
         _lock.EnterWriteLock();
         try
         {
-            // Fix 8: Same bounded options used for all (de)serialization
-            var opts = new JsonSerializerOptions { WriteIndented = true, MaxDepth = 8 };
-
             // Deep-clone via JSON round-trip so the update lambda cannot mutate the live instance
-            var json = JsonSerializer.Serialize(_currentConfig, opts);
-            var newConfig = JsonSerializer.Deserialize<WallArtConfig>(json, opts) ?? new WallArtConfig();
+            var json = JsonSerializer.Serialize(_currentConfig, WriteOptions);
+            var newConfig = JsonSerializer.Deserialize<WallArtConfig>(json, ReadOptions) ?? new WallArtConfig();
 
             updateAction(newConfig);
             newConfig.Validate(); // clamp any values the caller may have set out of range
 
-            var newJson = JsonSerializer.Serialize(newConfig, opts);
+            var newJson = JsonSerializer.Serialize(newConfig, WriteOptions);
 
-            // Fix 4: Atomic write — write to .tmp then replace, so a crash mid-write
-            // never leaves a half-written (corrupt) config.json on disk.
+            // Atomic write: replace via temp file so a crash never leaves a corrupt config.json
             var tempPath = _configPath + ".tmp";
             File.WriteAllText(tempPath, newJson);
             File.Move(tempPath, _configPath, overwrite: true);

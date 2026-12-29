@@ -2,10 +2,14 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using Microsoft.Win32;
 
 namespace WallArt.Services;
 
+/// <summary>
+/// Handles Windows desktop integration: sets the wallpaper through the modern
+/// IDesktopWallpaper COM interface (with a legacy Win32 fallback), trims the
+/// local cache, and creates/removes the Startup folder shortcut.
+/// </summary>
 public class WallpaperManager : IWallpaperManager
 {
     private const int SPI_SETDESKWALLPAPER = 0x0014;
@@ -60,69 +64,87 @@ public class WallpaperManager : IWallpaperManager
     }
 
     private readonly IConfigurationService _configService;
+    private readonly ILogService _logService;
     private readonly string _cacheDirectory;
     private readonly string _exePath;
 
-    public WallpaperManager(IConfigurationService configService)
+    public WallpaperManager(IConfigurationService configService, ILogService logService)
     {
         _configService = configService;
+        _logService = logService;
         var pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
         _cacheDirectory = Path.Combine(pictures, "Wallpaper Art");
         if (!Directory.Exists(_cacheDirectory))
         {
             Directory.CreateDirectory(_cacheDirectory);
         }
-        
+
         using var process = System.Diagnostics.Process.GetCurrentProcess();
         _exePath = process.MainModule?.FileName ?? string.Empty;
     }
 
     public void SetWallpaper(string imagePath)
     {
-        // Fix 2: Validate the path is within the cache directory before any Win32 call
+        // Ensure the path stays within the cache directory before any Win32 call
         var validated = SecurityHelper.EnsurePathIsWithin(imagePath, _cacheDirectory);
 
         try
         {
             var desktopWallpaper = (IDesktopWallpaper)new DesktopWallpaperClass();
-            uint monitorCount = desktopWallpaper.GetMonitorDevicePathCount();
-
-            for (uint i = 0; i < monitorCount; i++)
+            try
             {
-                string monitorId = desktopWallpaper.GetMonitorDevicePathAt(i);
-                desktopWallpaper.SetWallpaper(monitorId, validated);
+                uint monitorCount = desktopWallpaper.GetMonitorDevicePathCount();
+
+                for (uint i = 0; i < monitorCount; i++)
+                {
+                    string monitorId = desktopWallpaper.GetMonitorDevicePathAt(i);
+                    desktopWallpaper.SetWallpaper(monitorId, validated);
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(desktopWallpaper);
             }
         }
         catch (Exception ex)
         {
-            // Fallback to legacy API if COM fails
-            Console.WriteLine($"COM IDesktopWallpaper failed, falling back to SystemParametersInfo: {ex.Message}");
-            SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, validated, SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
+            // Fallback to the legacy API when the modern COM wallpaper interface is unavailable.
+            _logService.LogError("COM IDesktopWallpaper failed, falling back to SystemParametersInfo.", ex);
+            var applied = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, validated, SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
+            if (!applied)
+            {
+                _logService.LogError("SystemParametersInfo also failed to set the wallpaper.");
+            }
         }
     }
 
+    // Delete the oldest cached wallpapers once the configured limit is exceeded.
     public void ManageCache()
     {
         var bounds = _configService.Current.CacheBounds;
         if (bounds <= 0) return;
-        
+
         var di = new DirectoryInfo(_cacheDirectory);
         var fileInfos = di.EnumerateFiles("*.jpg").Concat(di.EnumerateFiles("*.png")).ToList();
 
         if (fileInfos.Count > bounds)
         {
             var filesToDelete = fileInfos.OrderBy(f => f.LastWriteTime).Take(fileInfos.Count - bounds);
-            foreach(var file in filesToDelete)
+            foreach (var file in filesToDelete)
             {
                 try
                 {
                     file.Delete();
                 }
-                catch { /* Ignore delete errors */ }
+                catch
+                {
+                    // Ignore delete errors
+                }
             }
         }
     }
 
+    // Used by the "clear cache" command; files currently locked by Windows are skipped.
     public void ClearCache()
     {
         var di = new DirectoryInfo(_cacheDirectory);
@@ -135,10 +157,14 @@ public class WallpaperManager : IWallpaperManager
             {
                 file.Delete();
             }
-            catch { /* Ignore if in use */ }
+            catch
+            {
+                // Ignore if in use
+            }
         }
     }
 
+    // Creates a .lnk in the user's Startup folder with the --autostart flag; no admin rights needed.
     public void SetAutostart(bool enable)
     {
         if (string.IsNullOrEmpty(_exePath)) return;
@@ -152,7 +178,7 @@ public class WallpaperManager : IWallpaperManager
             {
                 Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
                 if (shellType == null) return;
-                
+
                 dynamic? shell = Activator.CreateInstance(shellType);
                 if (shell == null) return;
 
@@ -162,14 +188,13 @@ public class WallpaperManager : IWallpaperManager
                 shortcut.Arguments = "--autostart";
                 shortcut.Description = "WallArt Daemon";
                 shortcut.Save();
-                
-                // Keep things neat, release the COM objects
+
                 Marshal.ReleaseComObject(shortcut);
                 Marshal.ReleaseComObject(shell);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Failed to create shortcut: {ex.Message}");
+                _logService.LogError("Failed to create the autostart shortcut.", ex);
             }
         }
         else
@@ -180,11 +205,15 @@ public class WallpaperManager : IWallpaperManager
                 {
                     File.Delete(shortcutPath);
                 }
-                catch { /* Ignore */ }
+                catch
+                {
+                    // Ignore
+                }
             }
         }
     }
-    
+
+    // Newest cached image, used when all providers fail so the desktop still changes.
     public string? GetFallbackImagePath()
     {
         var di = new DirectoryInfo(_cacheDirectory);

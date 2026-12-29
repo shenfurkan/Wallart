@@ -1,10 +1,20 @@
-﻿<Application x:Class="WallArt.App"
+﻿<!-- Application shell. Startup and exit are handled in App.xaml.cs; this file only wires up
+     shared resources so every window can use the same theme and converters. -->
+<Application x:Class="WallArt.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              Startup="Application_Startup"
              Exit="Application_Exit"
              ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
-        <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
+        <ResourceDictionary>
+            <!-- Theme brushes, converters and control styles live in Themes/Theme.xaml -->
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Themes/Theme.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Global converter used for showing/hiding the update progress row -->
+            <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
+        </ResourceDictionary>
     </Application.Resources>
 </Application>

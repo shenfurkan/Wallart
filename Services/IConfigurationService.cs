@@ -2,6 +2,7 @@ using WallArt.Models;
 
 namespace WallArt.Services;
 
+/// <summary>Read/write access to the persisted WallArtConfig.</summary>
 public interface IConfigurationService
 {
     WallArtConfig Current { get; }
@@ -12,5 +13,6 @@ public interface IConfigurationService
     /// </summary>
     string? ConfigLoadWarning { get; }
 
+    /// <summary>Applies a change to a cloned config, validates it and saves atomically.</summary>
     void Update(Action<WallArtConfig> updateAction);
 }

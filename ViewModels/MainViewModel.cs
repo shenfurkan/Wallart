@@ -1,17 +1,23 @@
 using System;
 using System.Collections.ObjectModel;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows.Input;
 using System.Windows.Threading;
-using WallArt.Commands;
 using WallArt.Models;
 using WallArt.Services;
 using WallArt.Services.Providers;
 
 namespace WallArt.ViewModels;
 
-public class MainViewModel : ViewModelBase, IDisposable
+/// <summary>
+/// Main window state and wallpaper update pipeline. The class is split by concern:
+/// - MainViewModel.cs: lifecycle, scheduler wiring and update flow
+/// - MainViewModel.Settings.cs: persisted preferences and provider toggles
+/// - MainViewModel.Commands.cs: button/tray commands
+/// - MainViewModel.Debug.cs: debug readouts and the visibility-aware refresh timer
+/// </summary>
+public partial class MainViewModel : ViewModelBase, IDisposable
 {
     private readonly IConfigurationService _configService;
     private readonly ILogService _logService;
@@ -21,173 +27,26 @@ public class MainViewModel : ViewModelBase, IDisposable
     private SmartScheduler _scheduler;
     private CancellationTokenSource? _cts;
     private readonly DispatcherTimer _debugTimer;
+    private readonly DateTime _processStartTime;
 
-    public string DebugNextRun => _scheduler != null ? _scheduler.NextRunTime.ToString("yyyy-MM-dd HH:mm:ss") : "Not Scheduled";
-    public string DebugAppUptime => (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).ToString(@"dd\.hh\:mm\:ss");
-    public string DebugMemory => $"{System.GC.GetTotalMemory(false) / 1024 / 1024} MB";
-    public string DebugStatus => IsUpdating ? "Fetching Artwork..." : (IsPaused ? "Paused" : "Idle (Waiting)");
+    // 0 means idle, 1 means an update is running. Interlocked keeps it safe across threads.
+    private int _updating;
+    private bool _disposed;
 
+    /// <summary>Live log lines for the Debug &amp; Logs tab.</summary>
     public ObservableCollection<string> Logs => _logService.Logs;
 
     private bool _isUpdating;
     public bool IsUpdating
     {
         get => _isUpdating;
-        set 
-        { 
-            _isUpdating = value; 
-            OnPropertyChanged(); 
+        set
+        {
+            _isUpdating = value;
+            OnPropertyChanged();
             OnPropertyChanged(nameof(DebugStatus));
         }
     }
-
-    public bool IsPaused
-    {
-        get => _configService.Current.IsPaused;
-        set 
-        { 
-            if (_configService.Current.IsPaused != value)
-            {
-                _configService.Update(c => c.IsPaused = value);
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(DebugStatus));
-                if (value) _scheduler.Stop();
-                else _scheduler.Start();
-                _logService.Log(value ? "Background fetching paused." : "Background fetching resumed.");
-            }
-        }
-    }
-
-    public int UpdateInterval
-    {
-        get => _configService.Current.UpdateIntervalMinutes;
-        set
-        {
-            if (_configService.Current.UpdateIntervalMinutes != value)
-            {
-                _configService.Update(c => c.UpdateIntervalMinutes = value);
-                OnPropertyChanged();
-                
-                // If it's -1 (Midnight), the scheduler itself needs to handle the logic.
-                // We pass TimeSpan.FromMinutes(value) which would be negative, so SmartScheduler needs to understand it.
-                var newInterval = value == -1 ? TimeSpan.FromTicks(-1) : TimeSpan.FromMinutes(value);
-                _scheduler?.UpdateInterval(newInterval);
-                
-                // Immediately force an update since the user just changed the settings explicitly
-                _ = UpdateWallpaperAsync();
-            }
-        }
-    }
-
-    public ObservableCollection<int> AvailableIntervals { get; } = new(new[] { 60, 360, 1440, -1 });
-
-    public ObservableCollection<ArtworkResult> History => new(_configService.Current.History);
-    
-    // Simplistic binding for Museum Toggles. A robust solution would use a wrapper class, but these direct properties will work for statically known providers.
-    public bool UseArtInstituteOfChicago
-    {
-        get => GetProviderToggle("Art Institute of Chicago");
-        set => SetProviderToggle("Art Institute of Chicago", value);
-    }
-    public bool UseClevelandMuseum
-    {
-        get => GetProviderToggle("Cleveland Museum of Art");
-        set => SetProviderToggle("Cleveland Museum of Art", value);
-    }
-    public bool UseMetropolitanMuseum
-    {
-        get => GetProviderToggle("Metropolitan Museum of Art");
-        set => SetProviderToggle("Metropolitan Museum of Art", value);
-    }
-    public bool UseVictoriaAndAlbert
-    {
-        get => GetProviderToggle("Victoria and Albert Museum");
-        set => SetProviderToggle("Victoria and Albert Museum", value);
-    }
-
-    public bool ShowTextOverlay
-    {
-        get => _configService.Current.ShowTextOverlay;
-        set
-        {
-            if (_configService.Current.ShowTextOverlay != value)
-            {
-                _configService.Update(c => c.ShowTextOverlay = value);
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    public bool PreferHorizontalImages
-    {
-        get => _configService.Current.PreferHorizontalImages;
-        set
-        {
-            if (_configService.Current.PreferHorizontalImages != value)
-            {
-                _configService.Update(c => c.PreferHorizontalImages = value);
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    // All four corners the user can choose from
-    public ObservableCollection<TextOverlayPosition> AvailableTextPositions { get; } =
-        new(new[] {
-            TextOverlayPosition.TopRight,
-            TextOverlayPosition.TopLeft,
-            TextOverlayPosition.BottomRight,
-            TextOverlayPosition.BottomLeft
-        });
-
-    public TextOverlayPosition TextPosition
-    {
-        get => _configService.Current.TextPosition;
-        set
-        {
-            if (_configService.Current.TextPosition != value)
-            {
-                _configService.Update(c => c.TextPosition = value);
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    // Human-readable label shown in the ComboBox
-    public static string GetTextPositionLabel(TextOverlayPosition pos) => pos switch
-    {
-        TextOverlayPosition.TopRight    => "Top Right (default)",
-        TextOverlayPosition.TopLeft     => "Top Left",
-        TextOverlayPosition.BottomRight => "Bottom Right",
-        TextOverlayPosition.BottomLeft  => "Bottom Left",
-        _                               => pos.ToString()
-    };
-
-    private bool GetProviderToggle(string name)
-    {
-        return !_configService.Current.ProviderToggles.TryGetValue(name, out var isEnabled) || isEnabled;
-    }
-
-    private void SetProviderToggle(string name, bool value)
-    {
-        _configService.Update(c => c.ProviderToggles[name] = value);
-        OnPropertyChanged(name.Replace(" ", "")); // Trigger UI updates if needed (though naming mismatch won't auto-resolve without mapping, the explicit properties above handle it)
-    }
-
-    private ArtworkResult? _activeArtwork;
-    public ArtworkResult? ActiveArtwork
-    {
-        get => _activeArtwork;
-        set { _activeArtwork = value; OnPropertyChanged(); }
-    }
-
-    public ICommand ForceUpdateCommand { get; }
-    public ICommand TogglePauseCommand { get; }
-    public ICommand ClearCacheCommand { get; }
-    public ICommand RestoreCommand { get; }
-    public ICommand ExitCommand { get; }
-    public ICommand OpenCacheCommand { get; }
-    public ICommand SaveLogsCommand { get; }
 
     public MainViewModel(
         IConfigurationService configService,
@@ -202,83 +61,32 @@ public class MainViewModel : ViewModelBase, IDisposable
         _imageService = imageService;
         _wallpaperManager = wallpaperManager;
 
+        // Cache the process start time once instead of creating a Process object on every debug tick.
+        using (var currentProcess = System.Diagnostics.Process.GetCurrentProcess())
+        {
+            _processStartTime = currentProcess.StartTime;
+        }
+
+        // Load recent artworks once; new ones are inserted at the top while the app runs.
+        History = new ObservableCollection<ArtworkResult>(_configService.Current.History);
+        while (History.Count > WallArtConfig.MaxHistoryEntries)
+            History.RemoveAt(History.Count - 1);
+
         ActiveArtwork = _configService.Current.ActiveArtwork;
-        
-        ForceUpdateCommand = new RelayCommand(async _ => 
-        {
-            _logService.Log("User requested wallpaper change.");
-            _scheduler?.ManualTriggerFired(); // Push background timer out
-            await UpdateWallpaperAsync();
-        }, _ => !IsUpdating);
-        
-        TogglePauseCommand = new RelayCommand(_ => { IsPaused = !IsPaused; });
-        ClearCacheCommand = new RelayCommand(_ => {
-            _logService.Log("Clearing local wallpaper cache...");
-            _wallpaperManager.ClearCache();
-            _logService.Log("Cache cleared.");
-        });
-        RestoreCommand = new RelayCommand(_ => {
-            var mainWindow = System.Windows.Application.Current.MainWindow as MainWindow;
-            if (mainWindow != null)
-            {
-                mainWindow.ShowInTaskbar = true;
-                mainWindow.Show();
-                if (mainWindow.WindowState == System.Windows.WindowState.Minimized)
-                    mainWindow.WindowState = System.Windows.WindowState.Normal;
-                mainWindow.Activate();
-            }
-        });
-        ExitCommand = new RelayCommand(_ => {
-            var mWindow = System.Windows.Application.Current.MainWindow as MainWindow;
-            if (mWindow != null)
-            {
-                mWindow.IsExplicitClose = true;
-            }
-            System.Windows.Application.Current.Shutdown();
-        });
-        OpenCacheCommand = new RelayCommand(_ =>
-        {
-            var pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
-            var cacheDir = System.IO.Path.Combine(pictures, "Wallpaper Art");
 
-            // Canonicalize and verify path stays within MyPictures before opening
-            var resolvedCache    = System.IO.Path.GetFullPath(cacheDir);
-            var resolvedPictures = System.IO.Path.GetFullPath(pictures) + System.IO.Path.DirectorySeparatorChar;
-            if (!resolvedCache.StartsWith(resolvedPictures, StringComparison.OrdinalIgnoreCase))
-            {
-                _logService.Log("Security: cache path is outside Pictures folder — open aborted.");
-                return;
-            }
+        InitializeCommands();
 
-            if (System.IO.Directory.Exists(resolvedCache))
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo()
-                {
-                    FileName       = resolvedCache,
-                    UseShellExecute = true,
-                    Verb           = "open"
-                });
-            }
-        });
-        SaveLogsCommand = new RelayCommand(_ => {
-            try
-            {
-                var desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-                var logFile = System.IO.Path.Combine(desktop, $"WallArt_Logs_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
-                System.IO.File.WriteAllLines(logFile, _logService.Logs);
-                _logService.Log($"Logs saved to Desktop: {System.IO.Path.GetFileName(logFile)}");
-            }
-            catch (Exception ex)
-            {
-                _logService.Log($"Failed to save logs: {ex.Message}");
-            }
-        });
-
+        // Keep the startup shortcut in sync with the persisted preference.
         _wallpaperManager.SetAutostart(_configService.Current.AutostartEnabled);
 
-        // Surface any config load warning (e.g. corrupted config was reset to defaults)
+        _logService.LogInfo("WallArt starting up.");
+        _logService.LogInfo($"Log file: {_logService.LogFilePath}");
+        _logService.LogInfo($"Runtime: {RuntimeInformation.FrameworkDescription} | OS: {RuntimeInformation.OSDescription}");
+        _logService.LogInfo($"Settings: interval={UpdateInterval}, paused={IsPaused}, overlay={ShowTextOverlay}, horizontalOnly={PreferHorizontalImages}, cacheLimit={_configService.Current.CacheBounds}");
+
+        // Surface any config load warning (for example, a corrupted config reset to defaults).
         if (_configService.ConfigLoadWarning is { } warning)
-            _logService.Log($"⚠ {warning}");
+            _logService.LogWarning(warning);
 
         var initialInterval = UpdateInterval == -1 ? TimeSpan.FromTicks(-1) : TimeSpan.FromMinutes(UpdateInterval);
         _scheduler = new SmartScheduler(UpdateWallpaperAsync, initialInterval, _logService);
@@ -287,19 +95,16 @@ public class MainViewModel : ViewModelBase, IDisposable
             _scheduler.Start();
         }
 
+        // The timer is created here but only runs while the window is visible (see SetDebugTimerActive).
         _debugTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        _debugTimer.Tick += (s, e) => {
-            OnPropertyChanged(nameof(DebugNextRun));
-            OnPropertyChanged(nameof(DebugAppUptime));
-            OnPropertyChanged(nameof(DebugMemory));
-        };
-        _debugTimer.Start();
-        
-        // On boot check if we are overdue
+        _debugTimer.Tick += OnDebugTimerTick;
+
+        // If the app was closed longer than the configured interval, catch up on launch.
         bool isOverdue;
         if (UpdateInterval == -1)
         {
-            isOverdue = _configService.Current.LastUpdateTime.Date < DateTime.Now.Date && _configService.Current.LastUpdateTime != DateTime.MinValue;
+            isOverdue = _configService.Current.LastUpdateTime.Date < DateTime.Now.Date
+                        && _configService.Current.LastUpdateTime != DateTime.MinValue;
         }
         else
         {
@@ -309,77 +114,125 @@ public class MainViewModel : ViewModelBase, IDisposable
 
         if (isOverdue && !IsPaused)
         {
-            _logService.Log("App launched and interval has already expired. Fetching immediately...");
+            _logService.LogInfo("Last update is overdue; fetching a new artwork now.");
             _ = UpdateWallpaperAsync();
         }
-        
-        _logService.Log("WallArt initialized with Smart System Scheduler.");
+
+        _logService.LogInfo("WallArt initialized.");
     }
 
+    private void UpdateHistoryUi(ArtworkResult artwork)
+    {
+        void Apply()
+        {
+            History.Insert(0, artwork);
+            while (History.Count > WallArtConfig.MaxHistoryEntries)
+                History.RemoveAt(History.Count - 1);
+        }
+
+        // ObservableCollection must be changed on the UI thread, but updates run in the background.
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            if (!dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+                dispatcher.BeginInvoke(Apply);
+        }
+        else
+        {
+            Apply();
+        }
+    }
+
+    /// <summary>
+    /// Runs one full update: fetch metadata + image, process it, set the wallpaper and save config.
+    /// Only one run can be active at a time; extra triggers return immediately.
+    /// </summary>
     private async Task UpdateWallpaperAsync()
     {
-        if (IsUpdating) return;
+        if (Interlocked.CompareExchange(ref _updating, 1, 0) != 0) return;
         IsUpdating = true;
-        _cts?.Cancel();
-        _cts?.Dispose();
-        _cts = new CancellationTokenSource();
+
+        using var cts = new CancellationTokenSource();
+        _cts = cts;
 
         try
         {
-            _logService.Log("Starting background update...");
-            var result = await _orchestrator.GetNextArtworkAsync(_cts.Token);
+            _logService.LogInfo("Starting background update...");
+            var result = await _orchestrator.GetNextArtworkAsync(cts.Token);
             var metadata = result.Metadata;
             var bytes = result.ImageBytes;
 
             if (metadata != null && bytes != null)
             {
-                var path = await _imageService.ProcessAndSaveArtworkAsync(bytes, metadata, _cts.Token, showText: ShowTextOverlay);
+                var showText = ShowTextOverlay;
+
+                // Resizing/drawing/encoding is CPU-heavy; keep it off the UI thread.
+                var path = await Task.Run(
+                    () => _imageService.ProcessAndSaveArtworkAsync(bytes, metadata, cts.Token, showText),
+                    cts.Token);
+                cts.Token.ThrowIfCancellationRequested();
                 _wallpaperManager.SetWallpaper(path);
-                
-                ActiveArtwork = metadata;
-                _configService.Update(c => {
+
+                _configService.Update(c =>
+                {
                     c.ActiveArtwork = metadata;
                     c.History.Insert(0, metadata);
-                    if (c.History.Count > 20)
+                    if (c.History.Count > WallArtConfig.MaxHistoryEntries)
                     {
-                        c.History.RemoveAt(c.History.Count - 1);
+                        c.History.RemoveRange(
+                            WallArtConfig.MaxHistoryEntries,
+                            c.History.Count - WallArtConfig.MaxHistoryEntries);
                     }
                     c.LastUpdateTime = DateTime.Now;
                 });
-                
+
+                UpdateHistoryUi(metadata);
+                ActiveArtwork = metadata;
                 _wallpaperManager.ManageCache();
-                _logService.Log("Update successful.");
+                _logService.LogInfo($"Update successful: {metadata.Title} ({metadata.ProviderName}).");
             }
             else
             {
-                _logService.Log("Update failed. Checking local cache...");
+                _logService.LogWarning("Update failed; checking local cache for a fallback image.");
                 var fallbackInfo = _wallpaperManager.GetFallbackImagePath();
                 if (fallbackInfo != null)
                 {
                     _wallpaperManager.SetWallpaper(fallbackInfo);
-                    _logService.Log($"Applied fallback: {fallbackInfo}");
+                    _logService.LogInfo($"Applied fallback wallpaper: {fallbackInfo}");
                 }
                 else
                 {
-                    _logService.Log("No local cache available for fallback.");
+                    _logService.LogWarning("No local cache available for fallback.");
                 }
+
                 _scheduler?.ScheduleTemporaryRetry(TimeSpan.FromMinutes(5));
             }
         }
+        catch (OperationCanceledException)
+        {
+            _logService.LogInfo("Update cancelled.");
+        }
         catch (Exception ex)
         {
-            _logService.Log($"Error during update: {ex.Message}");
+            _logService.LogError("Error during update.", ex);
         }
         finally
         {
+            _cts = null;
             IsUpdating = false;
+            Interlocked.Exchange(ref _updating, 0);
         }
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
+        _logService.LogInfo("WallArt shutting down.");
+        _debugTimer.Tick -= OnDebugTimerTick;
+        _debugTimer.Stop();
         _cts?.Cancel();
-        _cts?.Dispose();
         _scheduler?.Dispose();
         GC.SuppressFinalize(this);
     }

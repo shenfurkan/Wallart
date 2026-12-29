@@ -34,8 +34,8 @@ internal static class SecurityHelper
     public static string EnsurePathIsWithin(string filePath, string expectedDirectory)
     {
         var resolvedFile = Path.GetFullPath(filePath);
-        var resolvedDir  = Path.GetFullPath(expectedDirectory)
-                           + Path.DirectorySeparatorChar;
+        var resolvedDir = Path.GetFullPath(expectedDirectory)
+                          + Path.DirectorySeparatorChar;
 
         if (!resolvedFile.StartsWith(resolvedDir, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException(

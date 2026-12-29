@@ -50,19 +50,19 @@ WallArt follows the **MVVM (Model View ViewModel)** architectural pattern to ens
 
 ### Install (Recommended)
 
-1. Click the [Download](https://github.com/shenfurkan/Wallart/releases) button
+1. Open [Releases](https://github.com/shenfurkan/Wallart/releases) and download `WallArt_v*_Setup.exe`.
 2. Run the installer. No administrator rights are required.
-3 The application will launch automatically  start on background.
+3. The application starts automatically and keeps running in the system tray. Each release also contains the standalone `WallArt.exe` if you prefer a portable setup.
 
 ## Uninstallation
 
-Use **Add or Remove Programs** or run the following command from the application directory:
+Use **Add or Remove Programs** (or the uninstall shortcut in the Start menu). You can also run the following command from the application directory:
 
 ```powershell
 WallArt.exe --uninstall
 ```
 
-This removes the autostart registration and local configuration. You will be prompted to either keep or delete the image cache.
+This removes the autostart shortcut, local configuration and logs. The installer asks whether to keep or delete the image cache.
 
 ## Data & Privacy
 

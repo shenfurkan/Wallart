@@ -1,0 +1,79 @@
+# Builds the single-file Windows executable and the Inno Setup installer on every main
+# push. Tag builds (v*) also attach both files to the matching GitHub release.
+name: Build Windows executable
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Tag name becomes the installer version; ordinary branch builds use a dev version.
+      - name: Determine app version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $version = '0.0.0-dev'
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # Self-contained single-file publish: the exe includes the .NET runtime,
+      # so users do not need to install .NET separately.
+      - name: Publish single-file executable
+        run: dotnet publish WallArt.csproj -c Release -r win-x64 --self-contained true -o publish
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      # Compiles installer.iss against publish\WallArt.exe and writes the setup exe
+      # to installer_output\WallArt_v<version>_Setup.exe.
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            throw 'ISCC.exe not found after installing Inno Setup.'
+          }
+
+          New-Item -ItemType Directory -Force installer_output | Out-Null
+          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" installer.iss
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WallArt-win-x64
+          path: |
+            publish/WallArt.exe
+            installer_output/WallArt_v*_Setup.exe
+
+      # Only tag builds create/update a GitHub release; normal pushes just keep the artifacts.
+      - name: Attach executable and installer to GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            publish/WallArt.exe
+            installer_output/WallArt_v*_Setup.exe
