@@ -260,13 +260,37 @@ public partial class MainViewModel : ViewModelBase, IDisposable
             if (metadata != null && bytes != null)
             {
                 var showText = ShowTextOverlay;
+                var monitors = _wallpaperManager.GetMonitors();
 
-                // Resizing/drawing/encoding is CPU-heavy; keep it off the UI thread.
-                var path = await Task.Run(
-                    () => _imageService.ProcessAndSaveArtworkAsync(bytes, metadata, cts.Token, showText),
-                    cts.Token);
-                cts.Token.ThrowIfCancellationRequested();
-                _wallpaperManager.SetWallpaper(path);
+                if (monitors.Count > 1)
+                {
+                    // Render the same artwork separately for each display's resolution so
+                    // side monitors with different aspect ratios are not stretched.
+                    var renders = new System.Collections.Generic.List<(string MonitorId, string Path)>();
+                    foreach (var monitor in monitors)
+                    {
+                        var monitorWidth = monitor.Width;
+                        var monitorHeight = monitor.Height;
+                        var monitorPath = await Task.Run(
+                            () => _imageService.ProcessAndSaveArtworkAsync(
+                                bytes, metadata, cts.Token, showText, monitorWidth, monitorHeight),
+                            cts.Token);
+                        renders.Add((monitor.Id, monitorPath));
+                    }
+
+                    cts.Token.ThrowIfCancellationRequested();
+                    foreach (var render in renders)
+                        _wallpaperManager.SetWallpaperOnMonitor(render.MonitorId, render.Path);
+                }
+                else
+                {
+                    // Resizing/drawing/encoding is CPU-heavy; keep it off the UI thread.
+                    var path = await Task.Run(
+                        () => _imageService.ProcessAndSaveArtworkAsync(bytes, metadata, cts.Token, showText),
+                        cts.Token);
+                    cts.Token.ThrowIfCancellationRequested();
+                    _wallpaperManager.SetWallpaper(path);
+                }
 
                 _configService.Update(c =>
                 {

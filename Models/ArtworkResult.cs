@@ -13,4 +13,7 @@ public class ArtworkResult
     public string Medium { get; set; } = string.Empty;
     public string ImageUrl { get; set; } = string.Empty;
     public string ProviderName { get; set; } = string.Empty;
+
+    // 64-bit perceptual hash (16 hex chars) used to skip visually identical repeats.
+    public string ImageHash { get; set; } = string.Empty;
 }

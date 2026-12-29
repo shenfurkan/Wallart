@@ -16,6 +16,8 @@ public partial class MainViewModel
     public ICommand OpenCacheCommand { get; private set; } = null!;
     public ICommand OpenLogsCommand { get; private set; } = null!;
     public ICommand SaveLogsCommand { get; private set; } = null!;
+    public ICommand BlacklistCurrentCommand { get; private set; } = null!;
+    public ICommand SaveFavoriteCommand { get; private set; } = null!;
 
     private void InitializeCommands()
     {
@@ -28,6 +30,34 @@ public partial class MainViewModel
         }, _ => !IsUpdating);
 
         TogglePauseCommand = new RelayCommand(_ => { IsPaused = !IsPaused; });
+
+        // User-driven filtering: never show the current artwork again.
+        BlacklistCurrentCommand = new RelayCommand(_ =>
+        {
+            var artwork = ActiveArtwork;
+            if (artwork == null) return;
+
+            var compositeId = $"{artwork.ProviderName}|{artwork.Id}";
+            _configService.Update(c =>
+            {
+                if (!c.BlacklistedArtworkIds.Contains(compositeId))
+                    c.BlacklistedArtworkIds.Add(compositeId);
+            });
+            _logService.LogInfo($"Blacklisted current artwork: {compositeId} ({artwork.Title}).");
+        }, _ => ActiveArtwork != null);
+
+        // Copy the current rendered wallpaper into the Favorites folder, which cache cleanup skips.
+        SaveFavoriteCommand = new RelayCommand(_ =>
+        {
+            var artwork = ActiveArtwork;
+            if (artwork == null) return;
+
+            var savedPath = _wallpaperManager.SaveCurrentToFavorites(artwork);
+            if (savedPath != null)
+                _logService.LogInfo($"Saved current wallpaper to Favorites: {savedPath}");
+            else
+                _logService.LogWarning("No cached wallpaper was available to save as favorite.");
+        }, _ => ActiveArtwork != null);
 
         ClearCacheCommand = new RelayCommand(_ =>
         {

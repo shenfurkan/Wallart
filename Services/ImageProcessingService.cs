@@ -13,9 +13,9 @@ using WallArt.Models;
 namespace WallArt.Services;
 
 /// <summary>
-/// Resizes downloaded artwork to a 4K canvas, optionally overlays the title/artist/source
-/// text, and saves the result as a JPEG in the local cache. Uses the Windows GDI+
-/// (System.Drawing) APIs so the app does not need a third-party imaging package.
+/// Resizes downloaded artwork to the target screen resolution, optionally overlays the
+/// title/artist/source text, and saves the result as a JPEG in the local cache. Uses the
+/// Windows GDI+ (System.Drawing) APIs so the app does not need a third-party imaging package.
 /// </summary>
 public class ImageProcessingService : IImageProcessingService, IDisposable
 {
@@ -102,12 +102,15 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
     }
 
     /// <summary>
-    /// Decodes the downloaded bytes, fits them onto a 4K canvas, optionally draws the
+    /// Decodes the downloaded bytes, fits them onto the target canvas, optionally draws the
     /// artwork info text, and writes the result into the local wallpaper cache.
     /// </summary>
-    public Task<string> ProcessAndSaveArtworkAsync(byte[] imageBytes, ArtworkResult metadata, CancellationToken cancellationToken = default, bool showText = true)
+    public Task<string> ProcessAndSaveArtworkAsync(byte[] imageBytes, ArtworkResult metadata, CancellationToken cancellationToken = default, bool showText = true, int targetWidth = 0, int targetHeight = 0)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        var outputWidth = targetWidth > 0 ? Math.Clamp(targetWidth, 640, 7680) : _targetWidth;
+        var outputHeight = targetHeight > 0 ? Math.Clamp(targetHeight, 360, 4320) : _targetHeight;
 
         // Keep the input stream alive for the lifetime of the GDI+ Image. Asking it not to
         // validate the pixel data yet just reads the header, so oversized images are rejected
@@ -118,7 +121,7 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
             throw new InvalidOperationException("Unsupported or corrupted image data.");
 
         // Guard against decompression bombs relative to the chosen screen output size.
-        var maxPixels = (long)_targetWidth * _targetHeight * 2;
+        var maxPixels = (long)outputWidth * outputHeight * 2;
         if ((long)source.Width * source.Height > maxPixels)
             throw new InvalidOperationException(
                 $"Security: image dimensions {source.Width}×{source.Height} exceed safe limit.");
@@ -126,9 +129,9 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         // Camera/phone exports often rely on the EXIF orientation flag instead of rotating pixels.
         ApplyExifOrientation(source);
 
-        _logService.LogInfo($"Processing image {source.Width}x{source.Height} -> {_targetWidth}x{_targetHeight}: {metadata.Title} by {metadata.Artist}");
+        _logService.LogInfo($"Processing image {source.Width}x{source.Height} -> {outputWidth}x{outputHeight}: {metadata.Title} by {metadata.Artist}");
 
-        using var output = new Bitmap(_targetWidth, _targetHeight, PixelFormat.Format24bppRgb);
+        using var output = new Bitmap(outputWidth, outputHeight, PixelFormat.Format24bppRgb);
         using var graphics = Graphics.FromImage(output);
 
         // High-quality resampling and text smoothing; these are cheap for one image per update.
@@ -138,7 +141,7 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         graphics.CompositingQuality = CompositingQuality.HighQuality;
         graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-        var targetRatio = (double)_targetWidth / _targetHeight;
+        var targetRatio = (double)outputWidth / outputHeight;
         var sourceRatio = (double)source.Width / source.Height;
         var ratioDiff = Math.Abs(sourceRatio - targetRatio);
 
@@ -149,15 +152,15 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
 
         if (ratioDiff <= 0.50)
         {
-            var scale = Math.Max((double)_targetWidth / source.Width, (double)_targetHeight / source.Height);
-            var cropWidth = (float)(_targetWidth / scale);
-            var cropHeight = (float)(_targetHeight / scale);
+            var scale = Math.Max((double)outputWidth / source.Width, (double)outputHeight / source.Height);
+            var cropWidth = (float)(outputWidth / scale);
+            var cropHeight = (float)(outputHeight / scale);
             var srcX = (float)((source.Width - cropWidth) / 2);
             var srcY = (float)((source.Height - cropHeight) / 2);
 
             graphics.DrawImage(
                 source,
-                new Rectangle(0, 0, _targetWidth, _targetHeight),
+                new Rectangle(0, 0, outputWidth, outputHeight),
                 srcX,
                 srcY,
                 cropWidth,
@@ -167,11 +170,11 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         }
         else
         {
-            var scale = Math.Min((double)_targetWidth / source.Width, (double)_targetHeight / source.Height);
+            var scale = Math.Min((double)outputWidth / source.Width, (double)outputHeight / source.Height);
             var drawWidth = (int)Math.Round(source.Width * scale);
             var drawHeight = (int)Math.Round(source.Height * scale);
-            var x = (_targetWidth - drawWidth) / 2;
-            var y = (_targetHeight - drawHeight) / 2;
+            var x = (outputWidth - drawWidth) / 2;
+            var y = (outputHeight - drawHeight) / 2;
 
             graphics.Clear(Color.Black);
             graphics.DrawImage(
@@ -186,12 +189,13 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         }
 
         if (showText)
-            DrawTypography(graphics, metadata);
+            DrawTypography(graphics, metadata, outputWidth, outputHeight);
 
         cancellationToken.ThrowIfCancellationRequested();
 
         var safeId = SecurityHelper.SanitizeId(metadata.Id);
-        var filename = $"{DateTime.Now:yyyyMMdd_HHmmss}_{safeId}.jpg";
+        // Include the target size so multi-monitor renders of the same artwork do not collide.
+        var filename = $"{DateTime.Now:yyyyMMdd_HHmmss}_{safeId}_{outputWidth}x{outputHeight}.jpg";
 
         // Verify the resolved path stays within the cache directory.
         var path = SecurityHelper.EnsurePathIsWithin(Path.Combine(_cacheDirectory, filename), _cacheDirectory);
@@ -268,12 +272,10 @@ public class ImageProcessingService : IImageProcessingService, IDisposable
         return cleaned.Length > 200 ? cleaned[..200] : cleaned;
     }
 
-    private void DrawTypography(Graphics graphics, ArtworkResult metadata)
+    private void DrawTypography(Graphics graphics, ArtworkResult metadata, int imageWidth, int imageHeight)
     {
         try
         {
-            var imageWidth = _targetWidth;
-            var imageHeight = _targetHeight;
             var paddingX = imageWidth * 0.03f;
             var paddingY = imageHeight * 0.03f;
             var maxTextWidth = (imageWidth * 0.55f) - paddingX;

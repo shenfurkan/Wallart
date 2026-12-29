@@ -23,7 +23,14 @@ internal static class Program
         await Run("Orchestrator skips history and repeats", TestOrchestratorSkipsHistory);
         await Run("Orchestrator respects legacy and composite blacklist", TestOrchestratorBlacklist);
         await Run("Orchestrator skips excluded objects and portrait images", TestOrchestratorFilters);
-        await Run("Orchestrator limits provider retries", TestOrchestratorRetryBudget);
+        await Run("Orchestrator skips colourless, white-paper and extreme-ratio images", TestOrchestratorVisualFilters);
+        await Run("Orchestrator promotes MET and AIC in weighted order", TestWeightedProviderOrder);
+        await Run("Orchestrator skips visual duplicates using dHash", TestOrchestratorDuplicateHashes);
+        await Run("Orchestrator honors vivid-color preference", TestOrchestratorVividPreference);
+        await Run("AIC provider favours boosted, on-view, popular paintings", TestAicProviderWeights);
+        await Run("AIC provider gently prefers dated artists", TestAicProviderPrefersDatedArtists);
+        await Run("Cleveland provider uses highlights and falls back past history", TestClevelandHighlightsAndFallback);
+        await Run("Orchestrator limits provider retries and cools down failures", TestOrchestratorRetryBudget);
         await Run("Scheduler restarts after Stop and schedules midnight", TestSchedulerLifecycle);
         await Run("ImageProcessing crops, pads, overlays text and matches target size", TestImageProcessing);
         await Run("UpdateService checks release, verifies checksum and downloads", TestUpdateService);
@@ -209,6 +216,300 @@ internal static class Program
         Assert(lowResResult.Metadata?.Id == "good", "Low-resolution image should be skipped.");
     }
 
+    private static byte[] MakePatternPng(int variant)
+    {
+        using var bmp = new Bitmap(1200, 800, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            if (variant == 1)
+            {
+                using var red = new SolidBrush(Color.FromArgb(220, 40, 40));
+                using var blue = new SolidBrush(Color.FromArgb(30, 80, 220));
+                using var yellow = new SolidBrush(Color.FromArgb(240, 210, 40));
+                g.FillRectangle(red, 0, 0, 600, 800);
+                g.FillRectangle(blue, 600, 0, 600, 800);
+                g.FillRectangle(yellow, 200, 150, 300, 200);
+            }
+            else
+            {
+                using var green = new SolidBrush(Color.FromArgb(40, 180, 70));
+                using var orange = new SolidBrush(Color.FromArgb(230, 120, 30));
+                using var blue = new SolidBrush(Color.FromArgb(40, 60, 190));
+                g.FillRectangle(green, 0, 0, 1200, 400);
+                g.FillRectangle(orange, 0, 400, 1200, 400);
+                g.FillRectangle(blue, 700, 200, 350, 450);
+            }
+        }
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    private static byte[] MakeWhitePaperPng()
+    {
+        using var bmp = new Bitmap(1200, 800, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.White);
+            using var brush = new SolidBrush(Color.CornflowerBlue);
+            g.FillRectangle(brush, 500, 300, 200, 200);
+        }
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    private static async Task TestOrchestratorVisualFilters()
+    {
+        var good = MakeArt("Museum A", "good", url: "https://example.test/landscape.png");
+        var landscapeBytes = MakePng(1200, 800);
+        var grayBytes = MakeImageBytes(1200, 800, Color.Gray, ImageFormat.Png);
+        var paperBytes = MakeWhitePaperPng();
+        var wideBytes = MakePng(4200, 900);
+
+        var grayProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "gray", url: "https://example.test/gray.png"),
+            good);
+        var grayLog = new FakeLog();
+        var grayResult = await MakeOrchestrator(new FakeConfig(), grayLog, new[] { grayProvider }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("gray") ? ImageResponse(grayBytes) : ImageResponse(landscapeBytes);
+        }).GetNextArtworkAsync();
+        Assert(grayResult.Metadata?.Id == "good", "Colourless image should be skipped.");
+        Assert(grayLog.Entries.Any(e => e.Message.Contains("colourless")), "Colourless rejection should be logged.");
+
+        var paperProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "paper", url: "https://example.test/paper.png"),
+            good);
+        var paperLog = new FakeLog();
+        var paperResult = await MakeOrchestrator(new FakeConfig(), paperLog, new[] { paperProvider }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("paper") ? ImageResponse(paperBytes) : ImageResponse(landscapeBytes);
+        }).GetNextArtworkAsync();
+        Assert(paperResult.Metadata?.Id == "good", "White-paper image should be skipped.");
+        Assert(paperLog.Entries.Any(e => e.Message.Contains("white paper")), "White-paper rejection should be logged.");
+
+        var wideProvider = new FakeProvider("Museum A",
+            MakeArt("Museum A", "wide", url: "https://example.test/wide.png"),
+            good);
+        var wideLog = new FakeLog();
+        var wideResult = await MakeOrchestrator(new FakeConfig(), wideLog, new[] { wideProvider }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("wide") ? ImageResponse(wideBytes) : ImageResponse(landscapeBytes);
+        }).GetNextArtworkAsync();
+        Assert(wideResult.Metadata?.Id == "good", "Extreme aspect-ratio image should be skipped.");
+        Assert(wideLog.Entries.Any(e => e.Message.Contains("extreme aspect ratio")), "Aspect-ratio rejection should be logged.");
+    }
+
+    private static Task TestWeightedProviderOrder()
+    {
+        var providers = new IArtProvider[]
+        {
+            new WeightedFakeProvider("Metropolitan Museum of Art", 3),
+            new WeightedFakeProvider("Art Institute of Chicago", 3),
+            new WeightedFakeProvider("Cleveland Museum of Art", 1),
+            new WeightedFakeProvider("Victoria and Albert Museum", 1)
+        };
+
+        const int iterations = 4000;
+        var favoredFirst = 0;
+        for (var i = 0; i < iterations; i++)
+        {
+            var order = ArtProviderOrchestrator.OrderProvidersForSelection(providers);
+            Assert(order.Count == providers.Length, "Weighted ordering must keep every provider.");
+            var first = order[0].ProviderName;
+            if (first is "Metropolitan Museum of Art" or "Art Institute of Chicago")
+                favoredFirst++;
+        }
+
+        // Weights 3/3/1/1 should give MET+AIC ~75% of first picks.
+        var ratio = (double)favoredFirst / iterations;
+        Assert(ratio > 0.65, $"MET+AIC were first only {ratio:P0} of the time; expected roughly 75%.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestOrchestratorDuplicateHashes()
+    {
+        var pattern1 = MakePatternPng(1);
+        var pattern2 = MakePatternPng(2);
+        var config = new FakeConfig();
+        var first = await MakeOrchestrator(config, new FakeLog(), new[]
+        {
+            new FakeProvider("Museum A", MakeArt("Museum A", "first", url: "https://example.test/p1.png"))
+        }, _ => ImageResponse(pattern1)).GetNextArtworkAsync();
+
+        Assert(first.Metadata?.Id == "first", "First pattern image should be accepted.");
+        Assert(first.Metadata != null && first.Metadata.ImageHash.Length == 16,
+            "Visual hash should be computed and stored on the artwork.");
+
+        config.Current.History = new List<ArtworkResult> { first.Metadata! };
+        var duplicate = MakeArt("Museum B", "duplicate", url: "https://example.test/dup.png");
+        var different = MakeArt("Museum B", "different", url: "https://example.test/diff.png");
+        var log = new FakeLog();
+        var result = await MakeOrchestrator(config, log, new[]
+        {
+            new FakeProvider("Museum B", duplicate, different)
+        }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return ImageResponse(path.Contains("dup") ? pattern1 : pattern2);
+        }).GetNextArtworkAsync();
+
+        Assert(result.Metadata?.Id == "different", "Visually duplicate artwork should be skipped.");
+        Assert(log.Entries.Any(e => e.Message.Contains("visually similar")), "Duplicate rejection should be logged.");
+    }
+
+    private static async Task TestOrchestratorVividPreference()
+    {
+        var good = MakeArt("Museum A", "good", url: "https://example.test/good.png");
+        var dark = MakeArt("Museum A", "dark", url: "https://example.test/dark.png");
+        var darkBytes = MakeImageBytes(1200, 800, Color.FromArgb(45, 32, 20), ImageFormat.Png);
+        var goodBytes = MakePatternPng(1);
+
+        // Default config allows muted/dark paintings.
+        var defaultResult = await MakeOrchestrator(new FakeConfig(), new FakeLog(), new[]
+        {
+            new FakeProvider("Museum A", dark, good)
+        }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("dark") ? ImageResponse(darkBytes) : ImageResponse(goodBytes);
+        }).GetNextArtworkAsync();
+        Assert(defaultResult.Metadata?.Id == "dark", "Muted artwork should be allowed by default.");
+
+        // Opt-in vivid preference retries with the next candidate.
+        var vividConfig = new FakeConfig();
+        vividConfig.Current.PreferVividColors = true;
+        var vividLog = new FakeLog();
+        var vividResult = await MakeOrchestrator(vividConfig, vividLog, new[]
+        {
+            new FakeProvider("Museum A", dark, good)
+        }, request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            return path.Contains("dark") ? ImageResponse(darkBytes) : ImageResponse(goodBytes);
+        }).GetNextArtworkAsync();
+        Assert(vividResult.Metadata?.Id == "good", "Low-vividness image should be skipped when enabled.");
+        Assert(vividLog.Entries.Any(e => e.Message.Contains("low-vividness")), "Vividness rejection should be logged.");
+    }
+
+    private static async Task TestAicProviderWeights()
+    {
+        const string json = """
+        {
+          "data": [
+            {
+              "title": "Plain Painting", "image_id": "plain-id", "artist_title": "Unknown Artist",
+              "is_public_domain": true, "artwork_type_title": "Painting",
+              "is_on_view": false, "is_boosted": false, "pageviews": 0
+            },
+            {
+              "title": "Famous Painting", "image_id": "famous-id", "artist_title": "Claude Monet",
+              "is_public_domain": true, "artwork_type_title": "Painting",
+              "is_on_view": true, "is_boosted": true, "pageviews": 1000000
+            }
+          ]
+        }
+        """;
+        var handler = new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        });
+        using var client = new HttpClient(handler);
+        var provider = new ArtInstituteOfChicagoProvider(new FakeLog(), client);
+
+        int famous = 0, plain = 0;
+        for (var i = 0; i < 60; i++)
+        {
+            var result = await provider.FetchHorizontalArtworkAsync();
+            if (result.Id == "famous-id") famous++;
+            else if (result.Id == "plain-id") plain++;
+        }
+
+        Assert(famous > plain * 3, $"Boosted/on-view painting should dominate; got famous={famous}, plain={plain}.");
+    }
+
+    private static async Task TestAicProviderPrefersDatedArtists()
+    {
+        const string json = """
+        {
+          "data": [
+            {
+              "title": "Undated", "image_id": "undated-id", "artist_title": "Artist A", "artist_display": "Artist A",
+              "is_public_domain": true, "artwork_type_title": "Painting",
+              "is_on_view": false, "is_boosted": false, "pageviews": 0, "colorfulness": 0
+            },
+            {
+              "title": "Dated", "image_id": "dated-id", "artist_title": "Artist B",
+              "artist_display": "Artist B (1800–1880)", "is_public_domain": true,
+              "artwork_type_title": "Painting", "is_on_view": false, "is_boosted": false,
+              "pageviews": 0, "colorfulness": 0
+            }
+          ]
+        }
+        """;
+        var handler = new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        });
+        using var client = new HttpClient(handler);
+        var provider = new ArtInstituteOfChicagoProvider(new FakeLog(), client);
+
+        int dated = 0, undated = 0;
+        for (var i = 0; i < 120; i++)
+        {
+            var result = await provider.FetchHorizontalArtworkAsync();
+            if (result.Id == "dated-id") dated++;
+            else if (result.Id == "undated-id") undated++;
+        }
+
+        Assert(dated > undated, $"Dated artist should be favoured; got dated={dated}, undated={undated}.");
+    }
+
+    private static async Task TestClevelandHighlightsAndFallback()
+    {
+        const string highlightData = """
+        {"data":[{"id":1,"title":"Highlight","creators":[{"description":"Dated Artist","birth_year":"1800","death_year":"1880"}],"creation_date":"1850","technique":"Oil on canvas","images":{"print":{"url":"https://example.test/highlight.jpg"}}}]}
+        """;
+        const string generalData = """
+        {"data":[{"id":2,"title":"General","creators":[{"description":"Other Artist","birth_year":"1820","death_year":"1890"}],"creation_date":"1870","technique":"Oil on canvas","images":{"print":{"url":"https://example.test/general.jpg"}}}]}
+        """;
+
+        // Every response carries both "info" (count request) and "data" (artwork request),
+        // because a random skip of 0 can make the artwork URL look like the count URL.
+        var highlightResponse = highlightData.Replace("{\"data\":", "{\"info\":{\"total\":1},\"data\":");
+        var generalResponse = generalData.Replace("{\"data\":", "{\"info\":{\"total\":2},\"data\":");
+        bool sawHighlight = false, sawGeneral = false;
+        var handler = new FakeHandler(request =>
+        {
+            var url = request.RequestUri?.ToString() ?? "";
+            var isHighlight = url.Contains("highlight=1");
+            if (isHighlight) sawHighlight = true;
+            else sawGeneral = true;
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(isHighlight ? highlightResponse : generalResponse, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler);
+        var config = new FakeConfig();
+        config.Current.History = new List<ArtworkResult> { new() { Id = "1" } };
+        var provider = new ClevelandMuseumOfArtProvider(client, new FakeLog(), config);
+
+        for (var i = 0; i < 30; i++)
+        {
+            var result = await provider.FetchHorizontalArtworkAsync();
+            Assert(result.Id == "2", "Cleveland should fall back to the general pool when highlights are already seen.");
+        }
+
+        Assert(sawHighlight && sawGeneral, "Cleveland should use both the highlight pool and the general fallback.");
+    }
+
     private static async Task TestOrchestratorRetryBudget()
     {
         var config = new FakeConfig();
@@ -219,6 +520,13 @@ internal static class Program
         var result = await orchestrator.GetNextArtworkAsync();
         Assert(result.Metadata == null && result.ImageBytes == null, "All failures should return nulls.");
         Assert(provider.Calls == 2, $"Provider should be called exactly 2 times, got {provider.Calls}.");
+
+        // A failed provider enters a cooldown and must not be retried on the next update.
+        var second = await orchestrator.GetNextArtworkAsync();
+        Assert(second.Metadata == null, "Cooling-down provider should not return artwork.");
+        Assert(provider.Calls == 2, $"Provider should not be called during cooldown, got {provider.Calls} calls.");
+        Assert(log.Entries.Any(e => e.Message.Contains("cooling down", StringComparison.OrdinalIgnoreCase)),
+            "Cooldown should be logged.");
     }
 
     // ---------- Scheduler ----------
@@ -318,6 +626,16 @@ internal static class Program
             {
                 Assert(img.Width == 1920 && img.Height == 1080, $"Expected 1920x1080, got {img.Width}x{img.Height}.");
             }
+
+            // Multi-monitor renders can request a specific target resolution per call.
+            var perMonitorPath = await service1080.ProcessAndSaveArtworkAsync(
+                landscapeBytes, smallMeta, default, showText: false, targetWidth: 2560, targetHeight: 1440);
+            using (var img = Image.FromFile(perMonitorPath))
+            {
+                Assert(img.Width == 2560 && img.Height == 1440,
+                    $"Expected per-monitor 2560x1440, got {img.Width}x{img.Height}.");
+            }
+            Assert(perMonitorPath != smallPath, "Per-monitor output should use a distinct filename.");
         }
         finally
         {
@@ -447,6 +765,21 @@ internal static class Program
                 throw new Exception("No more fake artworks.");
             return Task.FromResult(_queue.Dequeue());
         }
+    }
+
+    private sealed class WeightedFakeProvider : IArtProvider
+    {
+        public string ProviderName { get; }
+        public int SelectionWeight { get; }
+
+        public WeightedFakeProvider(string name, int weight)
+        {
+            ProviderName = name;
+            SelectionWeight = weight;
+        }
+
+        public Task<ArtworkResult> FetchHorizontalArtworkAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(MakeArt(ProviderName, "1"));
     }
 
     private sealed class FakeProviderName : IArtProvider

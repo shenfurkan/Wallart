@@ -19,6 +19,9 @@ public class MetropolitanMuseumOfArtProvider : IArtProvider
 
     public string ProviderName => "Metropolitan Museum of Art";
 
+    // The Met's curated highlight pool is consistently strong, so give it more weight.
+    public int SelectionWeight => 3;
+
     public MetropolitanMuseumOfArtProvider(HttpClient httpClient, ILogService logService)
     {
         _httpClient = httpClient;
@@ -98,6 +101,14 @@ public class MetropolitanMuseumOfArtProvider : IArtProvider
         {
             throw new Exception("Skipping painting with no named artist — retrying.");
         }
+
+        // Established artists usually have birth/death dates or a biography on record;
+        // give those a gentle preference without excluding artists that lack them.
+        var hasArtistDates = !string.IsNullOrWhiteSpace(GetString(root, "artistBeginDate")) ||
+                             !string.IsNullOrWhiteSpace(GetString(root, "artistEndDate")) ||
+                             !string.IsNullOrWhiteSpace(GetString(root, "artistDisplayBio"));
+        if (!hasArtistDates && Random.Shared.Next(100) < 50)
+            throw new Exception("Skipping artist without documented lifespan — retrying.");
 
         SecurityHelper.RequireHttps(imageUrl);
 

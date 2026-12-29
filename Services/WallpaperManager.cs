@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using WallArt.Models;
 
 namespace WallArt.Services;
 
@@ -85,6 +87,19 @@ public class WallpaperManager : IWallpaperManager
 
     public void SetWallpaper(string imagePath)
     {
+        ApplyWallpaper(monitorId: null, imagePath);
+    }
+
+    public void SetWallpaperOnMonitor(string monitorId, string imagePath)
+    {
+        if (string.IsNullOrWhiteSpace(monitorId))
+            throw new ArgumentException("A monitor identifier is required.", nameof(monitorId));
+
+        ApplyWallpaper(monitorId, imagePath);
+    }
+
+    private void ApplyWallpaper(string? monitorId, string imagePath)
+    {
         // Ensure the path stays within the cache directory before any Win32 call
         var validated = SecurityHelper.EnsurePathIsWithin(imagePath, _cacheDirectory);
 
@@ -97,12 +112,19 @@ public class WallpaperManager : IWallpaperManager
                 // Windows applying its own extra stretch/fit scaling on top of that.
                 desktopWallpaper.SetPosition(4);
 
-                uint monitorCount = desktopWallpaper.GetMonitorDevicePathCount();
-
-                for (uint i = 0; i < monitorCount; i++)
+                if (monitorId != null)
                 {
-                    string monitorId = desktopWallpaper.GetMonitorDevicePathAt(i);
                     desktopWallpaper.SetWallpaper(monitorId, validated);
+                }
+                else
+                {
+                    uint monitorCount = desktopWallpaper.GetMonitorDevicePathCount();
+
+                    for (uint i = 0; i < monitorCount; i++)
+                    {
+                        string id = desktopWallpaper.GetMonitorDevicePathAt(i);
+                        desktopWallpaper.SetWallpaper(id, validated);
+                    }
                 }
             }
             finally
@@ -119,6 +141,66 @@ public class WallpaperManager : IWallpaperManager
             {
                 _logService.LogError("SystemParametersInfo also failed to set the wallpaper.");
             }
+        }
+    }
+
+    public IReadOnlyList<MonitorInfo> GetMonitors()
+    {
+        var monitors = new List<MonitorInfo>();
+        try
+        {
+            var desktopWallpaper = (IDesktopWallpaper)new DesktopWallpaperClass();
+            try
+            {
+                uint count = desktopWallpaper.GetMonitorDevicePathCount();
+                for (uint i = 0; i < count; i++)
+                {
+                    var id = desktopWallpaper.GetMonitorDevicePathAt(i);
+                    var rect = desktopWallpaper.GetMonitorRECT(id);
+                    var width = Math.Max(0, rect.Right - rect.Left);
+                    var height = Math.Max(0, rect.Bottom - rect.Top);
+                    if (width > 0 && height > 0)
+                        monitors.Add(new MonitorInfo(id, width, height));
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(desktopWallpaper);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.LogWarning("Could not enumerate monitors; using the primary display only.", ex);
+        }
+
+        return monitors;
+    }
+
+    // Copies the most recent cached wallpaper into the Favorites subfolder so cache cleanup keeps it.
+    public string? SaveCurrentToFavorites(ArtworkResult metadata)
+    {
+        try
+        {
+            var cacheDir = new DirectoryInfo(_cacheDirectory);
+            var latest = cacheDir.EnumerateFiles("*.jpg")
+                .Concat(cacheDir.EnumerateFiles("*.png"))
+                .OrderByDescending(f => f.LastWriteTime)
+                .FirstOrDefault();
+            if (latest == null) return null;
+
+            var favoritesDir = Path.Combine(_cacheDirectory, "Favorites");
+            Directory.CreateDirectory(favoritesDir);
+            var safeId = SecurityHelper.SanitizeId(metadata.Id);
+            var targetPath = SecurityHelper.EnsurePathIsWithin(
+                Path.Combine(favoritesDir, $"{DateTime.Now:yyyyMMdd_HHmmss}_{safeId}.jpg"),
+                _cacheDirectory);
+            File.Copy(latest.FullName, targetPath, overwrite: true);
+            return targetPath;
+        }
+        catch (Exception ex)
+        {
+            _logService.LogError("Could not save the current wallpaper to Favorites.", ex);
+            return null;
         }
     }
 

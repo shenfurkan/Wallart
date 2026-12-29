@@ -15,19 +15,43 @@ public class ClevelandMuseumOfArtProvider : IArtProvider
 {
     private readonly HttpClient _httpClient;
     private readonly ILogService _logService;
+    private readonly IConfigurationService _configService;
 
     public string ProviderName => "Cleveland Museum of Art";
 
-    public ClevelandMuseumOfArtProvider(HttpClient httpClient, ILogService logService)
+    public ClevelandMuseumOfArtProvider(HttpClient httpClient, ILogService logService, IConfigurationService configService)
     {
         _httpClient = httpClient;
         _logService = logService;
+        _configService = configService;
     }
 
     public async Task<ArtworkResult> FetchHorizontalArtworkAsync(CancellationToken cancellationToken = default)
     {
-        _logService.LogInfo($"[{ProviderName}] Fetching artworks...");
-        const string baseUrl = "https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&type=Painting&limit=1";
+        // The highlight set is small, so avoid items already in recent history and
+        // fall back to the full pool if the highlight list overlaps too much.
+        var recentlySeen = new System.Collections.Generic.HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _configService.Current.History)
+            recentlySeen.Add(item.Id);
+
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var useHighlights = attempt < 3 && Random.Shared.Next(100) < 70;
+            var candidate = await FetchCandidateAsync(useHighlights, cancellationToken);
+            if (!recentlySeen.Contains(candidate.Id) || attempt == 3)
+                return candidate;
+        }
+
+        throw new Exception("No fresh artwork found.");
+    }
+
+    private async Task<ArtworkResult> FetchCandidateAsync(bool useHighlights, CancellationToken cancellationToken)
+    {
+        _logService.LogInfo($"[{ProviderName}] Fetching {(useHighlights ? "highlighted " : "")}paintings...");
+        var baseUrl = useHighlights
+            ? "https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&type=Painting&highlight=1&limit=1"
+            : "https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&type=Painting&limit=1";
 
         // Read the current total first so the random skip never points past the end.
         using var countResponse = await _httpClient.GetAsync($"{baseUrl}&skip=0", cancellationToken);
@@ -61,14 +85,22 @@ public class ClevelandMuseumOfArtProvider : IArtProvider
         var id = art.GetProperty("id").GetInt32().ToString();
         var title = GetString(art, "title") ?? "Unknown";
         var artist = "Unknown";
+        var hasArtistDates = false;
         if (art.TryGetProperty("creators", out var creators) &&
             creators.ValueKind == JsonValueKind.Array &&
             creators.GetArrayLength() > 0)
         {
-            artist = GetString(creators[0], "description") ?? "Unknown";
+            var creator = creators[0];
+            artist = GetString(creator, "description") ?? "Unknown";
+            hasArtistDates = !string.IsNullOrWhiteSpace(GetString(creator, "birth_year")) ||
+                             !string.IsNullOrWhiteSpace(GetString(creator, "death_year"));
         }
         if (artist == "Unknown")
             throw new Exception("Skipping painting with no named creator — retrying.");
+
+        // Established artists usually have recorded birth/death years; gently prefer them.
+        if (!hasArtistDates && Random.Shared.Next(100) < 50)
+            throw new Exception("Skipping artist without documented lifespan — retrying.");
 
         var date = GetString(art, "creation_date") ?? "";
         var medium = GetString(art, "technique") ?? "Painting";

@@ -32,6 +32,7 @@ public class WallArtConfig
 
     public bool ShowTextOverlay { get; set; } = true;
     public bool PreferHorizontalImages { get; set; } = true;
+    public bool PreferVividColors { get; set; } = false;
     public TextOverlayPosition TextPosition { get; set; } = TextOverlayPosition.TopRight;
 
     public List<string> BlacklistedArtworkIds { get; set; } = new();

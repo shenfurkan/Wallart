@@ -45,9 +45,9 @@ public class VictoriaAndAlbertMuseumProvider : IArtProvider
             throw new Exception("No artworks found.");
 
         // Full-text q=painting can also match drawings, prints or decorative objects that
-        // merely mention a painting. Keep actual paintings, preferring ones with a named maker.
-        var paintingIndices = new System.Collections.Generic.List<int>();
-        var namedPaintingIndices = new System.Collections.Generic.List<int>();
+        // merely mention a painting. Keep actual paintings and weight the pool toward
+        // named makers and works currently on display in the museum galleries.
+        var paintings = new System.Collections.Generic.List<(int Index, double Weight)>();
         for (var i = 0; i < count; i++)
         {
             var candidate = records[i];
@@ -55,24 +55,41 @@ public class VictoriaAndAlbertMuseumProvider : IArtProvider
             if (!objectType.Contains("painting", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            paintingIndices.Add(i);
             var makerName = candidate.TryGetProperty("_primaryMaker", out var maker) &&
                             maker.TryGetProperty("name", out var name)
                 ? name.GetString() ?? ""
                 : "";
-            if (!string.IsNullOrWhiteSpace(makerName) &&
-                !makerName.Equals("unknown", StringComparison.OrdinalIgnoreCase) &&
-                !makerName.Equals("unknown artist", StringComparison.OrdinalIgnoreCase))
+            var hasNamedMaker = !string.IsNullOrWhiteSpace(makerName) &&
+                                !makerName.Equals("unknown", StringComparison.OrdinalIgnoreCase) &&
+                                !makerName.Equals("unknown artist", StringComparison.OrdinalIgnoreCase);
+            var isOnDisplay = candidate.TryGetProperty("_currentLocation", out var location) &&
+                              location.TryGetProperty("onDisplay", out var onDisplayProp) &&
+                              onDisplayProp.ValueKind == JsonValueKind.True;
+
+            double weight = 1;
+            if (hasNamedMaker) weight *= 3;
+            if (isOnDisplay) weight *= 4;
+            paintings.Add((i, weight));
+        }
+
+        if (paintings.Count == 0)
+            throw new Exception("No paintings found on this page.");
+
+        var totalWeight = 0.0;
+        foreach (var painting in paintings) totalWeight += painting.Weight;
+        var roll = Random.Shared.NextDouble() * totalWeight;
+        var chosenIndex = paintings[^1].Index;
+        foreach (var painting in paintings)
+        {
+            roll -= painting.Weight;
+            if (roll <= 0)
             {
-                namedPaintingIndices.Add(i);
+                chosenIndex = painting.Index;
+                break;
             }
         }
 
-        if (paintingIndices.Count == 0)
-            throw new Exception("No paintings found on this page.");
-
-        var chosenIndices = namedPaintingIndices.Count > 0 ? namedPaintingIndices : paintingIndices;
-        var record = records[chosenIndices[Random.Shared.Next(chosenIndices.Count)]];
+        var record = records[chosenIndex];
 
         // systemNumber is already alphanumeric, but sanitize it anyway since it becomes a filename ID.
         var id = SecurityHelper.SanitizeId(record.GetProperty("systemNumber").GetString());

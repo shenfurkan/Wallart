@@ -14,7 +14,7 @@ WallArt runs quietly in the background and updates your desktop wallpaper on a c
   - 🏛️ Metropolitan Museum of Art (New York)
   - 🏛️ Cleveland Museum of Art
   - 🏛️ Victoria and Albert Museum (London)
-- **Smart Image Processing** Resizes and crops artwork to 4K (3840×2160) using Lanczos3 resampling; intelligently letterboxes portraits with a black background.
+- **Smart Image Processing** Resizes and crops artwork to your primary display's resolution using high-quality GDI+ resampling; intelligently letterboxes unusual aspect ratios with a black background.
 - **Typography Overlay** Renders artwork metadata (title, artist, and source) directly onto the wallpaper using the Google Sans font (configurable position and scale).
 - **Instant Refresh** Skip any artwork immediately with a single click.
 - **Provider Customization** Enable or disable individual museum sources via the Settings tab.
@@ -25,7 +25,12 @@ WallArt runs quietly in the background and updates your desktop wallpaper on a c
 - **Horizontal Image Priority** Optionally filter out portrait oriented artworks so only landscape images are set as your wallpaper
 - **Automatic Updates** Checks GitHub Releases at startup and once a day; newer installers download and install in the background, then WallArt restarts in the tray
 - **Screen-Aware Sizing** Wallpapers are rendered at the primary display's resolution and aspect ratio instead of always being upscaled to 4K
-- **Quality-First Selection** Prefers museum highlights, named artists, relevance-ranked pages and higher-resolution images; skips low-resolution results
+- **Quality-First Selection** Prefers museum highlights, curated/on-view works, named and dated artists, relevance-ranked pages and higher-resolution images
+- **Visual Filtering & Duplicate Avoidance** Skips decorative objects, low-resolution images, colourless prints, white-paper scans, extreme aspect ratios and perceptually identical repeats (dHash)
+- **Blacklist & Favorites** Hide the current artwork from all future updates or save it to `Pictures\Wallpaper Art\Favorites`; favorites are kept when the cache is cleaned
+- **Vivid Color Preference** Optional setting that skips very dark, flat or muted results so brighter, more colorful artwork is preferred
+- **Multi-Monitor Rendering** Renders the artwork separately for each display's own resolution instead of stretching the primary image
+- **Resilient Fetching** A museum API that fails repeatedly cools down for 10 minutes instead of stalling every update
 
 ---
 

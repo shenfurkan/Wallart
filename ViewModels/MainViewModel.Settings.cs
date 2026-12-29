@@ -108,6 +108,19 @@ public partial class MainViewModel
         }
     }
 
+    public bool PreferVividColors
+    {
+        get => _configService.Current.PreferVividColors;
+        set
+        {
+            if (_configService.Current.PreferVividColors != value)
+            {
+                _configService.Update(c => c.PreferVividColors = value);
+                OnPropertyChanged();
+            }
+        }
+    }
+
     // All four corners the user can choose from for the overlay text.
     public ObservableCollection<TextOverlayPosition> AvailableTextPositions { get; } =
         new(new[]
@@ -161,6 +174,8 @@ public partial class MainViewModel
         {
             _activeArtwork = value;
             OnPropertyChanged();
+            // Enable/disable the blacklist and favorite commands for the new artwork.
+            System.Windows.Input.CommandManager.InvalidateRequerySuggested();
         }
     }
 }

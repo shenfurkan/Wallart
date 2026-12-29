@@ -64,8 +64,22 @@ public partial class MainWindow : Window
 
         _notifyIcon.DoubleClick += (_, _) => RestoreWindow();
 
-        // Minimal tray context menu for now; exiting is the only action needed there.
+        // Tray shortcuts for the common actions without opening the window.
         var contextMenu = new ContextMenuStrip();
+
+        var changeItem = new ToolStripMenuItem("Change Wallpaper Now");
+        changeItem.Click += (_, _) => _viewModel.ForceUpdateCommand.Execute(null);
+        contextMenu.Items.Add(changeItem);
+
+        var blacklistItem = new ToolStripMenuItem("Don't Show Current Artwork Again");
+        blacklistItem.Click += (_, _) => _viewModel.BlacklistCurrentCommand.Execute(null);
+        contextMenu.Items.Add(blacklistItem);
+
+        var favoriteItem = new ToolStripMenuItem("Save Current to Favorites");
+        favoriteItem.Click += (_, _) => _viewModel.SaveFavoriteCommand.Execute(null);
+        contextMenu.Items.Add(favoriteItem);
+        contextMenu.Items.Add(new ToolStripSeparator());
+
         var exitItem = new ToolStripMenuItem("Exit WallArt");
         exitItem.Click += (_, _) =>
         {

@@ -9,5 +9,10 @@ namespace WallArt.Services;
 public interface IArtProvider
 {
     string ProviderName { get; }
+
+    // Relative chance of being picked first. Higher means the collection is tried
+    // more often; the orchestrator still gives every enabled provider a chance.
+    int SelectionWeight => 1;
+
     Task<ArtworkResult> FetchHorizontalArtworkAsync(CancellationToken cancellationToken = default);
 }
